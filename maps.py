@@ -60,7 +60,7 @@ CRITICAL = {"placing": ("Нода не на місці", "Misplaced"),
             **{kind: names for kind, names in FAILS.items() if kind != "noise"}}
 SURVEY = ("RPs", "SPs")         # карти топозйомки
 # порядок малювання: пізніші зверху
-STATES = ("plan", "all", "outside", "good", "missing", "noise", "gps", "tests", "battery", "record", "dead", "day",
+STATES = ("plan", "all", "outside", "good", "noise", "missing", "gps", "tests", "battery", "record", "dead", "day",
           "lost", "restored", "moved", "placing")
 # група R: пункти прийому, кружки; E: вибухові ПЗ, трикутники; S: вібраційні ПЗ, квадрати.
 # Кольори не повторюють червоного й помаранчевого зон. Розбитих раніше тисячі, тому вони
@@ -84,13 +84,15 @@ STYLES = {
     # дрібні, з чорною обводкою: під випавшими має бути видно зону, через яку вони
     # випали. На карті ПЗ випавших немає
     ("lost", "R"): Style((255, 235, 0), 14, "circle", BLACK, 1.75),
-    # група N: ноди. Решта пунктів має той самий вигляд, що на карті ПП
+    # група N: ноди. Випавші мають той самий вигляд, що на карті ПП
     ("good", "N"): Style((0, 235, 235), 9, "circle", BLACK, 1),
-    ("outside", "N"): Style((150, 185, 185), 9, "circle", BLACK, 1),
-    ("missing", "N"): Style((25, 70, 200), 15, "circle", BLACK, 1),
+    ("plan", "N"): Style((70, 85, 95), 4, "circle"),
+    ("all", "N"): Style((125, 125, 125), 9, "circle"),
+    ("outside", "N"): Style((25, 70, 200), 8, "circle"),
+    ("missing", "N"): Style(WHITE, 17, "circle", (0, 50, 230), 4),
     # помилки яскраві й більші за решту, кожна свого кольору; шуму найбільше, тому він
-    # спокійний, щоб не перебивати важливішого
-    ("noise", "N"): Style((190, 150, 175), 11, "circle", BLACK, 1),
+    # чорний і менший: його добре видно на бірюзових нодах, а яскраві помітніші
+    ("noise", "N"): Style(BLACK, 16, "circle", WHITE, 1),
     ("gps", "N"): Style((130, 255, 0), 17, "circle", BLACK, 1.75),
     ("tests", "N"): Style(WHITE, 19, "circle", RED, 4),
     ("battery", "N"): Style(MAGENTA, 17, "circle", BLACK, 1.75),
@@ -98,7 +100,7 @@ STYLES = {
     ("dead", "N"): Style((155, 0, 245), 18, "circle", BLACK, 1.75),
     ("placing", "N"): Style((255, 0, 0), 24, "circle", BLACK, 2.5),
 }
-STYLES.update({(state, "N"): STYLES[state, "R"] for state in ("plan", "all", "lost")})
+STYLES["lost", "N"] = STYLES["lost", "R"]
 SIGN = 38                       # пікселів, найбільша позначка пункту в легенді
 # sign: насиченість зразка в легенді, %, більша за заливку на карті, щоб колір читався
 Zone = namedtuple("Zone", "text line width fill sign")
@@ -401,7 +403,7 @@ def with_legend(image, kind, table, zones):
             y = top + i * row
             if i % 2 == 0:
                 draw.rectangle((left + 4, y - row // 2, right - 3, y + row // 2), fill=(240, 243, 248))
-            urgent = state == "critical" or state in CRITICAL        # "critical": підсумок, без значка
+            urgent = state in CRITICAL       # класи критичних помилок червоні, підсумок чорний
             tone = (200, 0, 0) if urgent else BLACK
             draw.text((left + pad, y), ua, font=bold, fill=tone, anchor="lm")
             draw.text((left + pad + bold.getlength(f"{ua} "), y), f"/ {en}", font=small,
@@ -411,7 +413,7 @@ def with_legend(image, kind, table, zones):
                 signs = [group] if group else []
                 if state in ("restored", "moved") and several:     # число лише загальне, тож обидва значки біля нього
                     signs = [] if group else list(groups)
-                for j, sign in enumerate(reversed(signs) if state not in (None, "critical") else ()):
+                for j, sign in enumerate(reversed(signs) if state else ()):
                     style = STYLES[state, sign]
                     stamp = dot(style, min(1.9, SIGN / style.diameter))
                     whole.paste(stamp, (round(x + 24 - 40 * j - stamp.width / 2),
@@ -857,7 +859,7 @@ def node_points(nodes, live, dropped, staked, placing, active):
         ("Активна розстановка", "Active spread", None, text(len(active)) if known else ["–"]),
         ("Ноди встановлено", "Deployed", None, text(count["good"] + critical + count["noise"])),
         ("Ноди без помилок", "No errors", "good", text(count["good"])),
-        ("Критичні помилки", "Critical errors", "critical", text(critical)),
+        ("Критичні помилки", "Critical errors", None, text(critical)),
         *((f"   {ua}", en, kind, text(count[kind])) for kind, (ua, en) in CRITICAL.items()),
         (*FAILS["noise"], "noise", text(count["noise"])),
         ("Ноди не встановлено", "Not deployed", "missing",

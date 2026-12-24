@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""AUTO_QC: копіювання польових даних з FTPS-сервера на ПК за вказану дату.
+"""AUTO_QC: копіювання польових даних з FTPS-сервера на ПК за вказану дату,
+за діапазон дат або за всі дати, за які є дані.
 
 Сервер використовується ЛИШЕ ДЛЯ ЧИТАННЯ: програма фізично не може надіслати
 команду, якої немає в READ_ONLY_COMMANDS (запис, видалення, перейменування,
@@ -23,6 +24,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import time
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -45,6 +47,9 @@ TRASH = BASE / "Temp_Deleted"            # замінені файли, по п�
 KEEP_DAYS = 10                           # стільки днів вони там зберігаються
 KEEP_XPS = 5                             # стільки останніх днів з файлами X лишаються завжди
 ASK_ABOVE = 20 * 1024 ** 3               # більший обсяг копіюється лише після згоди
+MIN_FREE = 3 * 1024 ** 3                 # якщо місця менше, запуск за кількома датами зупиняється
+LIST_MINUTES = 30                        # стільки хвилин такий запуск не перечитує папки сервера
+RECONNECT_MINUTES = (1, 5, 10)           # паузи перед новими спробами, коли сервер недоступний
 DEFAULTS = {
     "host": "ftp.example.com",
     "port": 21,
@@ -202,6 +207,8 @@ class Server:
         self.password = None
         self.ftp = None
         self.use_mlsd = True
+        self.keep_lists = False          # запуск за кількома датами: не перечитувати папки щоразу
+        self.lists = {}
 
     def _open(self, implicit, verify):
         pin = "" if verify else self.cfg["cert_sha256"]
@@ -268,6 +275,9 @@ class Server:
         else:
             saved = False
         if self.password is None:
+            if UNATTENDED:
+                ftp.close()
+                raise UserError("Сервер не прийняв пароль. Запустіть програму ще раз і введіть його.")
             typed = True
             self.password = getpass.getpass(
                 f"Пароль для {self.cfg['user']} (символи не показуються): ")
@@ -335,7 +345,14 @@ class Server:
         return self.retry(run)
 
     def walk(self, root):
-        """Повертає (files, problems) для всього дерева."""
+        """(files, problems) для всього дерева; за потреби з нещодавно прочитаного списку."""
+        made, files, problems = self.lists.get(root, (None, [], []))
+        if not self.keep_lists or made is None or time.monotonic() - made > LIST_MINUTES * 60:
+            files, problems = self.read_tree(root)
+            self.lists[root] = time.monotonic(), files, problems
+        return [dict(f) for f in files], list(problems)
+
+    def read_tree(self, root):
         files, problems = [], []
         stack = [(root, 0)]
         folders = 0
@@ -450,6 +467,7 @@ def show(wire):
         return raw.decode("cp1251", "replace")
 
 
+UNATTENDED = False                       # запуск за кількома датами: запитань не ставимо
 COLORS = False                           # чи вміє вікно програми показувати кольори
 LOG = []      # рядки, які потраплять у звіт
 
@@ -489,6 +507,9 @@ def say(text=""):
 
 
 def yes(question):
+    if UNATTENDED:
+        say(f"  Запитання без відповіді, вважаємо «ні»: {question}")
+        return False
     return input(f"{question} [т/н]: ").strip().lower() in ("т", "так", "y", "yes")
 
 
@@ -1702,7 +1723,7 @@ def may_copy(results):
     if need > free:
         say(f"  НЕ СКОПІЙОВАНО: бракує місця на диску, треба {human(need)}, є {human(free)}")
         return False
-    if need > ASK_ABOVE and not yes(f"\nОбсяг великий: {human(need)}. Копіювати?"):
+    if need > ASK_ABOVE and not UNATTENDED and not yes(f"\nОбсяг великий: {human(need)}. Копіювати?"):
         say(f"  НЕ СКОПІЙОВАНО: ви відмовилися копіювати {human(need)}")
         return False
     return True
@@ -1753,16 +1774,17 @@ def process_day(server, sources, day):
     LOG[:] = [f"Запуск {started:%d.%m.%Y %H:%M}: перегляд папок сервера не завершено"]
     save_report(report, [])
     LOG.clear()
-    results = [scan(server, source, day) for source in sources]
-    print()
-    summary(results, day)
-    say()
-    place = len(LOG)
-    say(f"Запуск: {started:%d.%m.%Y %H:%M}. Перевірено папок: {len(results)}")
-    for r in results:
-        LOG.append(f"  {r['source']['name']}: {r['source']['remote_dir']}")
-    rows, failed = [], 0
+    results, place, rows, failed = [], 0, [], 0
     try:
+        for source in sources:
+            results.append(scan(server, source, day))
+        print()
+        summary(results, day)
+        say()
+        place = len(LOG)
+        say(f"Запуск: {started:%d.%m.%Y %H:%M}. Перевірено папок: {len(results)}")
+        for r in results:
+            LOG.append(f"  {r['source']['name']}: {r['source']['remote_dir']}")
         say(f"\nТИМЧАСОВА ПАПКА {TRASH}")
         clean_trash()
         say(f"  замінені файли зберігаються там щонайменше {KEEP_DAYS} днів")
@@ -1804,6 +1826,12 @@ def process_day(server, sources, day):
     except KeyboardInterrupt:
         say("\nПЕРЕРВАНО користувачем, копіювання неповне")
         raise
+    except Exception as exc:                 # непередбачене: причина має бути у звіті за цю дату
+        text = f"обробку дати перервано, перевірено не все ({type(exc).__name__}: {show(str(exc))})"
+        say(f"\nПОМИЛКА: {text}")
+        results.append(own_block("Програма"))
+        not_checked(results[-1], text, 1)
+        raise
     finally:
         save_report(report, rows, results, place)
         show_lines("\n" + "\n".join(critical_block(results) + remark_blocks(results)))
@@ -1817,6 +1845,248 @@ def process_day(server, sources, day):
             print(f"Точки поза допуском після розбивки: {beyond_file(report)}")
         if count := sum(len(r["critical"]) for r in results):    # видно без прокручування
             show_lines(f"КРИТИЧНИХ ПОМИЛОК: {count}, перелік на початку звіту")
+    return results, report
+
+
+# ---------------------------------------------------------------- кілька дат поспіль
+
+DATE_TEXT = r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\.\d{1,2}\.(?:\d{4}|\d\d)"
+ALL_DATES = ("всі", "усі", "все", "all")
+EXIT = ("в", "вихід", "0", "q", "exit")
+
+
+def parse_range(text):
+    """(з, по) з рядка на зразок «01.12.2026 - 23.12.2026» або None."""
+    found = re.fullmatch(rf"(?:з\s+)?({DATE_TEXT})\s*(?:-|–|—|\.\.+|до|по|\s)\s*({DATE_TEXT})",
+                         text.strip(), re.I)
+    days = [parse_date(part) for part in found.groups()] if found else [None]
+    return (min(days), max(days)) if all(days) else None
+
+
+def named_days(files, root):
+    """{дата: [файли]} за датами в назвах, за тим самим правилом, що й відбір за одну дату."""
+    today = dt.date.today()
+    dated, matchers, days = any_date(today, False), {}, {}
+    words = [re.compile(month, re.I) for month in MONTHS]
+    for item in files:
+        name = date_name(root, item["path"])
+        numbers = {int(n) for run in re.findall(r"\d+", name) for size in (1, 2)
+                   for n in (run[i:i + size] for i in range(len(run) - size + 1))}
+        months = {m for m in range(1, 13) if m in numbers or words[m - 1].search(name)}
+        years = {today.year, today.year - 1} | {int(y) for y in re.findall(r"(?=(20\d\d))", name)}
+        found = []
+        for year in years:
+            for month in months:
+                for number in numbers:
+                    try:
+                        day = dt.date(year, month, number)
+                    except ValueError:
+                        continue
+                    if day not in matchers:
+                        matchers[day] = date_matcher(day)
+                    if matchers[day](name):
+                        found.append(day)
+        if len(found) > 1 and not dated.search(name):
+            # дата без року підходить до кожного року: беремо найближчу до часу зміни файлу
+            changed = item["modified"].astimezone().date() if item["modified"] else today
+            found = [min(found, key=lambda d: abs(d - changed))]
+        for day in found:
+            days.setdefault(day, []).append(item)
+    return days
+
+
+def data_days(server, sources):
+    """Дати, за які є дані на сервері або на ПК.
+
+    Повертає ({дата: {джерело: [файли сервера]}}, джерела, які не прочитано).
+    """
+    days, unread = {}, []
+    for source in sources:
+        name = source["name"]
+        print(f"\nПереглядаю: {name}")
+        try:
+            files, problems = server.walk(source["root"])
+            if problems:
+                unread.append(f"{name}: не прочитано вкладених шляхів {len(problems)}")
+            for day, items in named_days(files, source["root"]).items():
+                days.setdefault(day, {})[name] = items
+        except (UserError, *NETWORK_ERRORS) as exc:
+            unread.append(f"{name}: {show(str(exc))}")
+        for folder in source["out"].glob("20??-??-??"):
+            day = parse_date(folder.name)
+            if day and any(p.is_file() for p in folder.rglob("*")):
+                days.setdefault(day, {}).setdefault(name, [])
+    return days, unread
+
+
+def spans(days):
+    """Дати коротко: «15.11.2026, 17.11.2026 - 20.11.2026»."""
+    groups = []
+    for day in sorted(days):
+        if groups and (day - groups[-1][1]).days == 1:
+            groups[-1][1] = day
+        else:
+            groups.append([day, day])
+    return ", ".join(f"{a:%d.%m.%Y}" + (f" - {b:%d.%m.%Y}" if a != b else "") for a, b in groups)
+
+
+def empty_days(first, last, days):
+    every = (first + dt.timedelta(days=n) for n in range((last - first).days + 1))
+    return [day for day in every if day not in days]
+
+
+def to_download(sources, found, days):
+    """Обсяг файлів за дати days, яких на ПК ще немає або які змінилися."""
+    total = 0
+    for day in days:
+        for source in sources:
+            for item in found[day].get(source["name"], ()):
+                target = local_path(source["out"] / day.isoformat(),
+                                    relative_to(source["root"], item["path"]))
+                if not target.exists() or difference(target, item):
+                    total += item["size"] or 0
+    return total
+
+
+def choose_days(server, sources, limits):
+    """Показує знайдені дати й чекає згоди. Повертає (дати, дні без даних) або None."""
+    found, unread = data_days(server, sources)
+    for text in unread:
+        show_lines(f"  ПОМИЛКА, перелік дат може бути неповний. {text}")
+    today = dt.date.today()
+    if future := [day for day in found if day > today]:
+        show_lines(f"  ПОМИЛКА в назвах файлів, дати ще не настали, пропускаю: {spans(future)}")
+    while True:
+        days = sorted(d for d in found if d <= today and (not limits or limits[0] <= d <= limits[1]))
+        if not days:
+            show_lines("\n  НЕМАЄ даних " + (f"за {limits[0]:%d.%m.%Y} - {limits[1]:%d.%m.%Y}" if limits
+                                            else "за жодну дату"))
+            return None
+        empty = empty_days(*(limits or (days[0], days[-1])), found)
+        print(f"\nДат з даними: {len(days)}, з {days[0]:%d.%m.%Y} по {days[-1]:%d.%m.%Y}")
+        for source in sources:
+            print(f"  {source['name']}: дат {sum(source['name'] in found[d] for d in days)}")
+        if gone := [d for d in days if not any(found[d].values())]:
+            print(f"  лише на ПК, на сервері їх уже немає: {spans(gone)}")
+        if empty:
+            show_lines(f"  НЕМАЄ даних за дні: {spans(empty)}")
+        print(f"  завантажити з сервера: {human(to_download(sources, found, days))}, "
+              f"вільно на диску: {human(shutil.disk_usage(BASE).free)}")
+        print("Дати йдуть від найдавнішої до найновішої, без запитань. Зупинити: Ctrl+C.")
+        answer = input("Enter = почати, н = скасувати, або вужчий діапазон "
+                       "(ДД.ММ.РРРР - ДД.ММ.РРРР): ").strip().lower()
+        if answer in ("", "т", "так", "y", "yes"):
+            return days, empty
+        if answer in ("н", "ні", "n", "no"):
+            return None
+        narrow = parse_range(answer)
+        if narrow:
+            limits = narrow
+        else:
+            print("Не зрозумів відповідь.")
+
+
+def day_line(day, results):
+    """(чи є критичні помилки, рядок підсумку за дату)."""
+    critical = sum(len(r["critical"]) for r in results)
+    partial = sum(bool(r["error"] or r["skipped"] or not r["done"]) for r in results)
+    notes = sum(len(r["remarks"]) for r in results)
+    missing = [r["source"]["name"] for r in results if "files" in r and not r["chosen"] and not r["error"]]
+    parts = [f"КРИТИЧНИХ ПОМИЛОК {critical}"] if critical else []
+    if missing:
+        parts.append(f"немає даних: {', '.join(missing)}")
+    parts.append(f"перевірено не все (неповних {partial} з {len(results)})" if partial
+                 else "усі передбачені перевірки виконано")
+    parts.append(f"зауважень: {notes}" if notes else "зауважень немає")
+    return bool(critical), f"  {day:%d.%m.%Y}: {', '.join(parts)}"
+
+
+def days_summary(days, empty, done, reason):
+    """Підсумок по датах: спершу критичне, потім решта."""
+    lines = [f"ПІДСУМОК ПО ДАТАХ {days[0]:%d.%m.%Y} - {days[-1]:%d.%m.%Y}: оброблено {len(done)} з {len(days)}"]
+    if left := [day for day in days if day not in done]:
+        lines.append(f"  ПОМИЛКА, не оброблено дат: {len(left)}. {spans(left)}. {reason}")
+        lines.append(f"  Щоб продовжити, введіть діапазон {left[0]:%d.%m.%Y} - {left[-1]:%d.%m.%Y}")
+    if empty:
+        lines.append(f"  НЕМАЄ даних за дні, звітів за них не буде: {spans(empty)}")
+    bad = [line for critical, line in done.values() if critical]
+    good = [line for critical, line in done.values() if not critical]
+    if bad:
+        lines += ["", f"КРИТИЧНІ ПОМИЛКИ Є У ДАТАХ: {len(bad)}", *bad]
+    if good:
+        lines += ["", f"БЕЗ КРИТИЧНИХ ПОМИЛОК: {len(good)}", *good]
+    return lines + ["", rf"Подробиці у звіті за кожну дату: {REPORTS}\<дата>"]
+
+
+def server_ready(server):
+    """Чи відповідає сервер; якщо ні, пробує ще кілька разів з паузами."""
+    for pause in (*RECONNECT_MINUTES, None):
+        try:
+            server.retry(lambda: server.ftp.voidcmd("NOOP"))
+            return True
+        except (UserError, *NETWORK_ERRORS) as exc:
+            show_lines(f"  ПОМИЛКА, сервер недоступний: {show(str(exc))}")
+        if pause:
+            print(f"  Наступна спроба через {pause} хв")
+            time.sleep(pause * 60)
+    return False
+
+
+def process_days(server, sources, days, empty):
+    """Обробляє дати поспіль; помилка однієї дати не зупиняє решту."""
+    global UNATTENDED
+    started, done, reason = dt.datetime.now(), {}, "Програму закрили або перервано"
+    path = REPORTS / (f"AUTO_QC_ПІДСУМОК_{days[0].isoformat()}_{days[-1].isoformat()}"
+                      f"_{started:%Y%m%d_%H%M%S}.txt")
+
+    def save():
+        lines = days_summary(days, empty, done, reason)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+            path.with_suffix(".html").write_text(as_html(path.stem, lines), encoding="utf-8")
+        except OSError as exc:
+            show_lines(f"  ПОМИЛКА, підсумок по датах не збережено: {exc}")
+        return lines
+
+    UNATTENDED = True
+    try:
+        for number, day in enumerate(days, 1):
+            left = (dt.datetime.now() - started) / (number - 1) * (len(days) - number + 1) if done else None
+            print(f"\n{'=' * 70}\nДАТА {number} з {len(days)}: {day:%d.%m.%Y}"
+                  + (f", лишилося приблизно {left.total_seconds() / 60:.0f} хв" if left else ""))
+            if (free := shutil.disk_usage(BASE).free) < MIN_FREE:
+                reason = f"Зупинено: на диску лишилося {human(free)}, треба щонайменше {human(MIN_FREE)}"
+                break
+            if not server_ready(server):
+                reason = "Зупинено: сервер недоступний"
+                break
+            try:
+                results, _ = process_day(server, sources, day)
+                done[day] = day_line(day, results)
+            except Exception as exc:         # решта дат має бути оброблена
+                show_lines(f"  ПОМИЛКА за {day:%d.%m.%Y}: {exc}")
+                done[day] = True, (f"  {day:%d.%m.%Y}: КРИТИЧНИХ ПОМИЛОК 1 або більше, обробку перервано "
+                                   f"({type(exc).__name__}: {show(str(exc))})")
+            save()
+    except KeyboardInterrupt:
+        reason = "Перервано користувачем"
+        raise
+    finally:
+        UNATTENDED = False
+        show_lines("\n" + "=" * 70 + "\n" + "\n".join(save()))
+        print(f"Підсумок по датах: {path.with_suffix('.html')}")
+
+
+def run_days(server, sources, limits):
+    """Запуск за діапазон (limits) або за всі дати (None); True, якщо щось оброблено."""
+    server.keep_lists, server.lists = True, {}
+    try:
+        if chosen := choose_days(server, sources, limits):
+            process_days(server, sources, *chosen)
+        return bool(chosen)
+    finally:
+        server.keep_lists, server.lists = False, {}
 
 
 def main():
@@ -1838,15 +2108,28 @@ def main():
         print("Підключено, з'єднання зашифроване.\nПапки з sources.json:")
         for source in sources:
             print(f"  {source['name']}: {source['remote_dir']}")
+        worked = False                       # чи вже щось оброблено
         while True:
-            answer = input("\nДата (ДД.ММ.РРРР), Enter = вихід: ").strip()
-            if not answer:
+            if worked:                       # тут звичний Enter не має запустити все спочатку
+                answer = input("\nГотово. Наступна дата, діапазон або «всі», Enter = вихід: ").strip()
+            else:
+                print("\nЩо обробити:\n"
+                      "  Enter                      усі дати, за які є дані\n"
+                      "  01.12.2026 - 24.12.2026    діапазон дат\n"
+                      "  24.12.2026                 одна дата\n"
+                      "  в                          вихід")
+                answer = input("Ваш вибір: ").strip() or ALL_DATES[0]
+            if not answer or answer.lower() in EXIT:
                 return 0
-            day = parse_date(answer)
-            if not day:
-                print("Не розпізнав дату. Приклад: 24.12.2026")
-                continue
-            process_day(server, sources, day)
+            if day := parse_date(answer):
+                process_day(server, sources, day)
+                worked = True
+            elif limits := parse_range(answer):
+                worked |= run_days(server, sources, limits)
+            elif answer.lower() in ALL_DATES:
+                worked |= run_days(server, sources, None)
+            else:
+                print("Не розпізнав. Приклади: 24.12.2026 або 01.12.2026 - 24.12.2026")
     except UserError as exc:
         print(exc)
         return 1
