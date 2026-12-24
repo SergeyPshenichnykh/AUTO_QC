@@ -32,8 +32,7 @@
     "check": "nodes",
     "limits": {
       "node_radius": 30,
-      "active_cover": 98.5,
-      "battery_low": 25
+      "active_cover": 98.5
     }
   },
   {

@@ -8,7 +8,8 @@
   4. Номер ноди у файлі не повторюється.
   5. Нода, яка вчора була на одному ПП, а сьогодні на іншому, - критична помилка.
   6. Нода, яка за GPS далі ніж radius від точки, вибитої топографами, - критична помилка.
-  7. Нода із зарядом low % і нижче - розряджена батарея, навіть якщо Status без помилки.
+  7. Заряд 0-19% - розряджена батарея, 20-34% - критичний стан батареї, навіть якщо
+     Status без помилки.
 """
 import datetime as dt
 import filecmp
@@ -27,7 +28,7 @@ import xlsx
 Node = namedtuple("Node", "serial point deployed pulled row")
 NEEDED = ("Status", "Node", "Line", "Flag", "Deployment time", "Pull time")
 PLACING = "Розміщення нод, критичні"
-STATUS = "Стан нод: Status з помилкою або розряджена батарея"
+STATUS = "Стан нод: Status з помилкою або слабка батарея"
 NAME = re.compile(r"nodestatus.*\.xlsx$", re.I)
 
 
@@ -225,14 +226,12 @@ TESTS = ("BITs", "THD", "Node Tilt", "Ch. Noise", "Response", "Gain", "Geophone 
          "Nat. Freq", "Damping", "Sensitivity", "Geophone Tilt", "Sensor Init.")
 LOUD = 2048                                   # з такої сходинки Geo. Noise Quantum ставить хрестик
 CROSS = "\u274c"
+# сходинка Battery % -> клас; точного заряду Quantum не пише
+CHARGE = {"0-9%": "battery", "10-19%": "battery", "20-34%": "weak"}
 
 
-def reasons(node, low):
-    """{клас: подробиця} - що з нодою не так; ключі як у maps.FAILS.
-
-    low: заряд, %, з якого й нижче батарея розряджена. Точного заряду у файлі немає, лише
-    сходинка (20-34%), тому розрядженою вважається і та сходинка, до якої low потрапляє.
-    """
+def reasons(node):
+    """{клас: подробиця} - що з нодою не так; ключі як у maps.FAILS."""
     row = {name: str(value).strip() for name, value in node.row.items()}
     noise, found = row.get("Geo. Noise", ""), {}
     if noise.lower() == "dead":
@@ -244,8 +243,8 @@ def reasons(node, low):
     if acquisition:
         found["record"] = ", ".join(acquisition)
     charge = row.get("Battery %", "")
-    if (level := re.search(r"\d+", charge)) and int(level[0]) <= low:
-        found["battery"] = f"Battery {charge}" + ("" if failed(node) else ", Status без помилки")
+    if charge in CHARGE:
+        found[CHARGE[charge]] = f"Battery {charge}" + ("" if failed(node) else ", Status без помилки")
     if tests := [name for name in TESTS if row.get(name) == CROSS]:
         found["tests"] = "не пройдено " + ", ".join(tests)
     gps = row.get("GPS", "")
@@ -256,14 +255,14 @@ def reasons(node, low):
     return found
 
 
-def fail_class(node, low):
-    """Один клас для ноди з помилкою Status або розрядженою батареєю, '' - помилки немає.
+def fail_class(node):
+    """Один клас для ноди з помилкою Status або слабкою батареєю, '' - помилки немає.
 
     Якщо причин кілька, береться перша за порядком maps.FAILS, решта лишається в подробицях.
     """
-    found = reasons(node, low)
+    found = reasons(node)
     if not failed(node):
-        return "battery" if "battery" in found else ""
+        return next((name for name in ("battery", "weak") if name in found), "")
     return next((name for name in maps.FAILS if name in found), "tests")
 
 
@@ -271,24 +270,24 @@ def percent(part, whole):
     return f"{maps.grouped(part)} ({maps.percents([part], whole)[0]})"
 
 
-def spread_lines(spread, nodes, placing, cover, low):
+def spread_lines(spread, nodes, placing, cover):
     """Рядки журналу про активну розстановку, ті самі числа, що в легенді карти.
 
     placing: номери ПП з помилками розміщення; усі відсотки від кількості ПП розстановки.
     """
     total = len(spread.points)
-    kinds = maps.point_classes(((n.point, fail_class(n, low)) for n in nodes), placing)
+    kinds = maps.point_classes(((n.point, fail_class(n)) for n in nodes), placing)
     inside = {n: kind for n, kind in kinds.items() if n in spread.points}
     count = Counter(inside.values())
+    count["missing"] = total - len(inside)
     critical = sum(count[k] for k in maps.CRITICAL)
     return [f"Активна розстановка: ПП {maps.grouped(total)} (100%), "
             f"ПЗ, які можна відпрацювати: {maps.grouped(len(spread.shots))}",
             f"  ноди встановлено: {percent(len(inside), total)}",
             f"  без помилок: {percent(count[""], total)}",
-            f"  критичні помилки: {percent(critical, total)}",
+            f"  критичний статус: {percent(critical, total)}",
             *(f"    {name}: {percent(count[k], total)}" for k, (name, _) in maps.CRITICAL.items()),
             f"  {maps.FAILS['noise'][0]}: {percent(count['noise'], total)}",
-            f"  ноди НЕ встановлено: {percent(total - len(inside), total)}",
             f"  ПП з нодами поза активною розстановкою: {maps.grouped(len(kinds) - len(inside))}",
             f"  ПЗ враховано, якщо ноди є щонайменше на {cover}% ПП його розстановки".replace(".", ",")]
 
@@ -329,13 +328,12 @@ def class_lines(found):
     return lines
 
 
-def check(folder, day, live, dropped, staked, no_staked, radius, low):
+def check(folder, day, live, dropped, staked, no_staked, radius):
     """Перевіряє NodeStatus за день. Повертає (topo.Remarks, [Node]).
 
     folder: папка Quantum за цей день, поруч з нею папки за інші дні;
     live, dropped: {номер: точка} проєктних і випавших ПП або None, якщо списку немає;
     radius: найбільша дозволена відстань ноди від точки топографів, м;
-    low: заряд, %, з якого й нижче батарея розряджена;
     staked: {номер: точка}, вибиті топографами ПП за ту саму дату, або None; no_staked: що з ними не так.
     """
     found = topo.Remarks()
@@ -405,8 +403,8 @@ def check(folder, day, live, dropped, staked, no_staked, radius, low):
 
     kinds = {name: [] for name in maps.FAILS}
     for node in nodes:
-        if kind := fail_class(node, low):
-            kinds[kind].append((node, ", ".join(reasons(node, low).values()) or "причини у файлі немає"))
+        if kind := fail_class(node):
+            kinds[kind].append((node, ", ".join(reasons(node).values()) or "причини у файлі немає"))
     for kind, items in kinds.items():
         name = maps.FAILS[kind][0]
         found.classes.append((STATUS, name, items))

@@ -533,10 +533,8 @@ def parse_date(text):
 
 # допуски ТЗ: ПЗ ± уздовж і ± упоперек лінії ПЗ, ПП: радіус, метри;
 # node_radius: найбільша відстань ноди за GPS від точки топографів;
-# active_cover: ПЗ можна відпрацювати, якщо ноди є на стількох % ПП його розстановки;
-# battery_low: заряд ноди, %, з якого й нижче батарея розряджена
-LIMITS = {"source_box": [20, 180], "receiver_radius": 30, "node_radius": 30, "active_cover": 98.5,
-          "battery_low": 25}
+# active_cover: ПЗ можна відпрацювати, якщо ноди є на стількох % ПП його розстановки
+LIMITS = {"source_box": [20, 180], "receiver_radius": 30, "node_radius": 30, "active_cover": 98.5}
 
 MONTHS = [                               # початки назв: укр. | рос. | англ.
     "січ|янв|jan", "лют|фев|feb", "бер|мар|mar", "кві|апр|apr", "тра|май|мая|may",
@@ -1188,7 +1186,7 @@ def check_nodes(results, day, stamp):
             staked, no_staked = nodes.staked_points(survey["source"]["out"] / day.isoformat(), day)
             no_staked = "; ".join(filter(None, (no_staked, *survey["broken"])))
         found, placed = nodes.check(crew["source"]["out"] / day.isoformat(), day, live, dropped,
-                               staked, no_staked, limits["node_radius"], limits["battery_low"])
+                               staked, no_staked, limits["node_radius"])
     except (OSError, ValueError, mesa.MesaError) as exc:
         say(f"  ПОМИЛКА: {exc}")
         not_checked(crew, f"перевірку даних Quantum перервано ({exc})", 1)
@@ -1206,8 +1204,8 @@ def check_nodes(results, day, stamp):
     placing = {n.point for group, _, items in found.classes if group == nodes.PLACING
                for n, _ in items or ()}
     if placed:
-        crew["classes"] = ((nodes.spread_lines(spread, placed, placing, limits["active_cover"],
-                                               limits["battery_low"]) if spread else []) + nodes.class_lines(found))
+        crew["classes"] = ((nodes.spread_lines(spread, placed, placing, limits["active_cover"])
+                            if spread else []) + nodes.class_lines(found))
         crew["errors"] = nodes.error_book(found, staked, spread)
     node_map(crew, placed, live, dropped, staked, placing, spread and spread.points, day, stamp)
 
@@ -1240,8 +1238,7 @@ def node_map(crew, placed, live, dropped, staked, placing, active, day, stamp):
     try:
         if live is None or dropped is None:
             raise maps.MapError("немає списків живих і випавших ПП від QC")
-        low = crew["source"]["limits"]["battery_low"]
-        for note in maps.node_map([(n.point, nodes.fail_class(n, low)) for n in placed], live,
+        for note in maps.node_map([(n.point, nodes.fail_class(n)) for n in placed], live,
                                   dropped, staked, placing, active, MAPS, day, fresh):
             say(f"  {note}")
         replace_file(fresh, target, stamp)

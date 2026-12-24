@@ -51,17 +51,23 @@ KINDS = {
 # класи нод з помилками; порядок - що важливіше, якщо причин кілька
 FAILS = {"dead": ("Геофон не працює", "Geophone dead"),
          "record": ("Збій запису", "Acquisition fault"),
-         "battery": ("Розряджена батарея", "Low battery"),
+         "battery": ("Розряджена батарея 0–19%", "Low battery"),
          "tests": ("Не пройдено тести", "Tests failed"),
          "gps": ("GPS не визначився", "No GPS fix"),
+         "weak": ("Критичний стан батареї 20–34%", "Battery critical"),
          "noise": ("Високий шум геофона", "High noise")}
-# критичні помилки ноди за важливістю; високий шум до них не входить
+# критичний статус ПП активної розстановки; високий шум до нього не входить
 CRITICAL = {"placing": ("Нода не на місці", "Misplaced"),
-            **{kind: names for kind, names in FAILS.items() if kind != "noise"}}
+            **{kind: names for kind, names in FAILS.items() if kind != "noise"},
+            "missing": ("Ноди не встановлено", "Not deployed")}
+# колір тексту рядків легенди, решта чорні
+LETTERS = {**dict.fromkeys(CRITICAL, (175, 0, 0)), "noise": (230, 105, 0)}
 SURVEY = ("RPs", "SPs")         # карти топозйомки
+NODE = 11                       # пікселів, шум і ноди поза активною на карті нод
+URGENT = 13                     # класи критичного статусу
 # порядок малювання: пізніші зверху
-STATES = ("plan", "all", "outside", "good", "noise", "missing", "gps", "tests", "battery", "record", "dead", "day",
-          "lost", "restored", "moved", "placing")
+STATES = ("plan", "all", "outside", "good", "noise", "missing", "weak", "gps", "tests", "battery", "record",
+          "dead", "day", "lost", "restored", "moved", "placing")
 # група R: пункти прийому, кружки; E: вибухові ПЗ, трикутники; S: вібраційні ПЗ, квадрати.
 # Кольори не повторюють червоного й помаранчевого зон. Розбитих раніше тисячі, тому вони
 # дрібні й без обводки, випавші майже такі самі, а повторні й добові більші й обведені
@@ -85,20 +91,20 @@ STYLES = {
     # випали. На карті ПЗ випавших немає
     ("lost", "R"): Style((255, 235, 0), 14, "circle", BLACK, 1.75),
     # група N: ноди. Випавші мають той самий вигляд, що на карті ПП
-    ("good", "N"): Style((0, 235, 235), 9, "circle", BLACK, 1),
     ("plan", "N"): Style((70, 85, 95), 4, "circle"),
     ("all", "N"): Style((125, 125, 125), 9, "circle"),
-    ("outside", "N"): Style((25, 70, 200), 8, "circle"),
-    ("missing", "N"): Style(WHITE, 17, "circle", (0, 50, 230), 4),
-    # помилки яскраві й більші за решту, кожна свого кольору; шуму найбільше, тому він
-    # чорний і менший: його добре видно на бірюзових нодах, а яскраві помітніші
-    ("noise", "N"): Style(BLACK, 16, "circle", WHITE, 1),
-    ("gps", "N"): Style((130, 255, 0), 17, "circle", BLACK, 1.75),
-    ("tests", "N"): Style(WHITE, 19, "circle", RED, 4),
-    ("battery", "N"): Style(MAGENTA, 17, "circle", BLACK, 1.75),
-    ("record", "N"): Style((255, 125, 0), 18, "circle", BLACK, 1.75),
-    ("dead", "N"): Style((155, 0, 245), 18, "circle", BLACK, 1.75),
-    ("placing", "N"): Style((255, 0, 0), 24, "circle", BLACK, 2.5),
+    # ноди без помилок найменші, критичні трохи більші за решту; важливіші малюються зверху
+    ("good", "N"): Style((130, 255, 0), 9, "circle", BLACK, 1),
+    ("outside", "N"): Style(WHITE, NODE, "circle", (0, 25, 120), 2.5),
+    ("missing", "N"): Style((0, 50, 230), URGENT, "circle", BLACK, 1),
+    ("noise", "N"): Style(BLACK, NODE, "circle", BLACK, 1),
+    ("weak", "N"): Style(MAGENTA, URGENT, "circle", BLACK, 1),
+    ("gps", "N"): Style((0, 255, 255), URGENT, "circle", BLACK, 1),
+    ("tests", "N"): Style(WHITE, URGENT, "circle", RED, 2.5),
+    ("battery", "N"): Style((255, 165, 200), URGENT, "circle", BLACK, 1),
+    ("record", "N"): Style((255, 125, 0), URGENT, "circle", BLACK, 1),
+    ("dead", "N"): Style((155, 0, 245), URGENT, "circle", BLACK, 1),
+    ("placing", "N"): Style((255, 0, 0), URGENT, "circle", BLACK, 1),
 }
 STYLES["lost", "N"] = STYLES["lost", "R"]
 SIGN = 38                       # пікселів, найбільша позначка пункту в легенді
@@ -403,11 +409,10 @@ def with_legend(image, kind, table, zones):
             y = top + i * row
             if i % 2 == 0:
                 draw.rectangle((left + 4, y - row // 2, right - 3, y + row // 2), fill=(240, 243, 248))
-            urgent = state in CRITICAL       # класи критичних помилок червоні, підсумок чорний
-            tone = (200, 0, 0) if urgent else BLACK
+            tone = LETTERS.get(state, BLACK)
             draw.text((left + pad, y), ua, font=bold, fill=tone, anchor="lm")
             draw.text((left + pad + bold.getlength(f"{ua} "), y), f"/ {en}", font=small,
-                      fill=tone if urgent else (90, 90, 90), anchor="lm")
+                      fill=LETTERS.get(state, (90, 90, 90)), anchor="lm")
             x = left + first
             for group, width, cell in zip(marks, widths, cells):
                 signs = [group] if group else []
@@ -857,20 +862,19 @@ def node_points(nodes, live, dropped, staked, placing, active):
     topo_known = staked is not None          # без топоданих не знаємо, де точки вже вибито
     table = [
         ("Активна розстановка", "Active spread", None, text(len(active)) if known else ["–"]),
-        ("Ноди встановлено", "Deployed", None, text(count["good"] + critical + count["noise"])),
+        ("Ноди встановлено", "Deployed", None, text(len(state.keys() & within))),
         ("Ноди без помилок", "No errors", "good", text(count["good"])),
-        ("Критичні помилки", "Critical errors", None, text(critical)),
-        *((f"   {ua}", en, kind, text(count[kind])) for kind, (ua, en) in CRITICAL.items()),
+        ("Критичний статус", "Critical status", None, text(critical)),
+        *((f"   {ua}", en, kind, text(count[kind]) if known or kind != "missing" else ["–"])
+          for kind, (ua, en) in CRITICAL.items()),
         (*FAILS["noise"], "noise", text(count["noise"])),
-        ("Ноди не встановлено", "Not deployed", "missing",
-         text(count["missing"]) if known else ["–"]),
         None,                                # далі друга колонка легенди
         ("Ноди поза активною", "Outside spread", "outside", plain(len(beyond), known)),
         ("   з них не на місці", "Misplaced", "placing", plain(len(beyond & set(placing)))),
         ("Проєктні ПП", "Planned", None, plain(len(live))),
         ("Розбито, ноди немає", "Staked, no node", "all", plain(count["all"], topo_known)),
         ("Ще не розбито", "Not staked yet", "plan", plain(count["plan"], topo_known)),
-        ("Випавші", "Dropped", "lost", plain(len(dropped))),
+        ("Випавші за проєктом", "Dropped by project", "lost", plain(len(dropped))),
     ]
     notes = ["; ".join(f"{ua.strip()} {cells[0]}" for ua, _, _, cells in filter(None, table))]
     if strange := len(state.keys() - live.keys()):
