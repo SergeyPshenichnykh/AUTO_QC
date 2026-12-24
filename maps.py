@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Карти для щоденного звіту: прогрес топографічної зйомки, окремо ПП і ПЗ.
+"""Карти для щоденного звіту: прогрес топографічної зйомки, окремо ПП і ПЗ, і стан нод.
 
 Підкладка: єдине зображення .jpg з файлом прив'язки .jgw у папці 04_Maps (UTM 36N,
 та сама система, що в SPS і файлах топозагону). Підкладка лише читається.
@@ -46,8 +46,22 @@ KINDS = {
                 (0, 60, 160), {"R": ""}),
     "SPs": Kind("Карта прогресу розбивки ПЗ / Source Points Staking Progress", "ПЗ", 24,
                 (150, 70, 0), {"E": "Вибухові / Explosive", "S": "Вібраційні / Vibro"}),
+    "NODES": Kind("Карта стану нод на ПП / Node Status", "ноди", 10, (0, 60, 160), {"N": ""}),
 }
-STATES = ("plan", "all", "day", "lost", "restored", "moved")     # порядок малювання: пізніші зверху
+# класи нод з помилками; порядок - що важливіше, якщо причин кілька
+FAILS = {"dead": ("Геофон не працює", "Geophone dead"),
+         "record": ("Збій запису", "Acquisition fault"),
+         "battery": ("Розряджена батарея", "Low battery"),
+         "tests": ("Не пройдено тести", "Tests failed"),
+         "gps": ("GPS не визначився", "No GPS fix"),
+         "noise": ("Високий шум геофона", "High noise")}
+# критичні помилки ноди за важливістю; високий шум до них не входить
+CRITICAL = {"placing": ("Нода не на місці", "Misplaced"),
+            **{kind: names for kind, names in FAILS.items() if kind != "noise"}}
+SURVEY = ("RPs", "SPs")         # карти топозйомки
+# порядок малювання: пізніші зверху
+STATES = ("plan", "all", "outside", "good", "missing", "noise", "gps", "tests", "battery", "record", "dead", "day",
+          "lost", "restored", "moved", "placing")
 # група R: пункти прийому, кружки; E: вибухові ПЗ, трикутники; S: вібраційні ПЗ, квадрати.
 # Кольори не повторюють червоного й помаранчевого зон. Розбитих раніше тисячі, тому вони
 # дрібні й без обводки, випавші майже такі самі, а повторні й добові більші й обведені
@@ -70,7 +84,21 @@ STYLES = {
     # дрібні, з чорною обводкою: під випавшими має бути видно зону, через яку вони
     # випали. На карті ПЗ випавших немає
     ("lost", "R"): Style((255, 235, 0), 14, "circle", BLACK, 1.75),
+    # група N: ноди. Решта пунктів має той самий вигляд, що на карті ПП
+    ("good", "N"): Style((0, 235, 235), 9, "circle", BLACK, 1),
+    ("outside", "N"): Style((150, 185, 185), 9, "circle", BLACK, 1),
+    ("missing", "N"): Style((25, 70, 200), 15, "circle", BLACK, 1),
+    # помилки яскраві й більші за решту, кожна свого кольору; шуму найбільше, тому він
+    # спокійний, щоб не перебивати важливішого
+    ("noise", "N"): Style((190, 150, 175), 11, "circle", BLACK, 1),
+    ("gps", "N"): Style((130, 255, 0), 17, "circle", BLACK, 1.75),
+    ("tests", "N"): Style(WHITE, 19, "circle", RED, 4),
+    ("battery", "N"): Style(MAGENTA, 17, "circle", BLACK, 1.75),
+    ("record", "N"): Style((255, 125, 0), 18, "circle", BLACK, 1.75),
+    ("dead", "N"): Style((155, 0, 245), 18, "circle", BLACK, 1.75),
+    ("placing", "N"): Style((255, 0, 0), 24, "circle", BLACK, 2.5),
 }
+STYLES.update({(state, "N"): STYLES[state, "R"] for state in ("plan", "all", "lost")})
 SIGN = 38                       # пікселів, найбільша позначка пункту в легенді
 # sign: насиченість зразка в легенді, %, більша за заливку на карті, щоб колір читався
 Zone = namedtuple("Zone", "text line width fill sign")
@@ -339,19 +367,22 @@ def with_legend(image, kind, table, zones):
     Шаблон сталий: рядки, значки й ширини стовпців однакові за будь-яку дату, міняються
     лише числа; чого не знаємо, те тире.
 
-    table: [(назва, English, стан або None, [текст для кожного стовпця])].
+    table: [(назва, English, стан або None, [текст для кожного стовпця])]; рядок None ділить
+    таблицю на дві колонки, друга стоїть праворуч над зонами.
     """
     from PIL import Image, ImageDraw
     face, bold, small = font(38), font(38, bold=True), font(32)
     row, pad, groups = 56, 36, KINDS[kind].groups
     marks = [None, *groups] if len(groups) > 1 else list(groups)
+    cut = table.index(None) if None in table else len(table)
+    columns = table[:cut], table[cut + 1:]
     first = pad + max(bold.getlength(f"{ua} ") + small.getlength(f"/ {en}")
-                      for ua, en, _, _ in table) + 50
+                      for ua, en, _, _ in filter(None, table)) + 50
     widths = [90 + bold.getlength("88 888 (88,8%)")] * len(marks)
     most = max(len(k.groups) for k in KINDS.values()) + 1       # стовпців на карті ПЗ
     side = round(first + most * widths[0] + 30)      # зони на обох картах на тому самому місці
     several = len(marks) > 1
-    height = 2 * 24 + row * (len(table) + several)
+    height = 2 * 24 + row * (max(map(len, columns)) + several)
     whole = Image.new("RGB", (SIZE[0], SIZE[1] + height), WHITE)
     whole.paste(image, (0, 0))
     draw = ImageDraw.Draw(whole)
@@ -365,27 +396,32 @@ def with_legend(image, kind, table, zones):
                       fill=BLACK, anchor="lm")
             x += width
         top += row
-    for i, (ua, en, state, cells) in enumerate(table):
-        y = top + i * row
-        if i % 2 == 0:
-            draw.rectangle((4, y - row // 2, side - 3, y + row // 2), fill=(240, 243, 248))
-        draw.text((pad, y), ua, font=bold, fill=BLACK, anchor="lm")
-        draw.text((pad + bold.getlength(f"{ua} "), y), f"/ {en}", font=small, fill=(90, 90, 90),
-                  anchor="lm")
-        x = first
-        for group, width, cell in zip(marks, widths, cells):
-            signs = [group] if group else []
-            if state in ("restored", "moved") and several:     # число лише загальне, тож обидва значки біля нього
-                signs = [] if group else list(groups)
-            for j, sign in enumerate(reversed(signs) if state else ()):
-                style = STYLES[state, sign]
-                stamp = dot(style, min(1.9, SIGN / style.diameter))
-                whole.paste(stamp, (round(x + 24 - 40 * j - stamp.width / 2),
-                                    y - stamp.height // 2), stamp)
-            draw.text((x + 50, y), cell, font=bold, fill=BLACK, anchor="lm")
-            x += width
+    for left, right, lines in ((0, side, columns[0]), (side, SIZE[0], columns[1])):
+        for i, (ua, en, state, cells) in enumerate(lines):
+            y = top + i * row
+            if i % 2 == 0:
+                draw.rectangle((left + 4, y - row // 2, right - 3, y + row // 2), fill=(240, 243, 248))
+            urgent = state == "critical" or state in CRITICAL        # "critical": підсумок, без значка
+            tone = (200, 0, 0) if urgent else BLACK
+            draw.text((left + pad, y), ua, font=bold, fill=tone, anchor="lm")
+            draw.text((left + pad + bold.getlength(f"{ua} "), y), f"/ {en}", font=small,
+                      fill=tone if urgent else (90, 90, 90), anchor="lm")
+            x = left + first
+            for group, width, cell in zip(marks, widths, cells):
+                signs = [group] if group else []
+                if state in ("restored", "moved") and several:     # число лише загальне, тож обидва значки біля нього
+                    signs = [] if group else list(groups)
+                for j, sign in enumerate(reversed(signs) if state not in (None, "critical") else ()):
+                    style = STYLES[state, sign]
+                    stamp = dot(style, min(1.9, SIGN / style.diameter))
+                    whole.paste(stamp, (round(x + 24 - 40 * j - stamp.width / 2),
+                                        y - stamp.height // 2), stamp)
+                draw.text((x + 50, y), cell, font=bold, fill=tone, anchor="lm")
+                x += width
     half = ZONE_SIGN[0] // 2, ZONE_SIGN[1] // 2
     middle, y = side + pad + CONTOUR_SIGN[0] // 2, SIZE[1] + 24 + CONTOUR_SIGN[1] // 2
+    if columns[1]:
+        y += row * len(columns[1]) + 12
     for name in reversed([n for n in ZONES if zones.get(n)]):
         zone = ZONES[name]
         if zone.fill:
@@ -728,7 +764,7 @@ def survey(topo_folder, earlier, project, ideal_folder, maps_folder, day, target
     if not has_pillow():
         raise MapError("не встановлено бібліотеку Pillow, програма пропонує її під час запуску")
     files, _ = topo.find_files(topo_folder)
-    missing = [f"{kind}_ALL" for kind in KINDS if (kind, "all") not in files]
+    missing = [f"{kind}_ALL" for kind in SURVEY if (kind, "all") not in files]
     if missing:
         raise MapError(f"немає файлу {' і '.join(missing)} топозагону")
     before = topo.find_files(earlier)[0] if earlier else {}
@@ -768,3 +804,91 @@ def survey(topo_folder, earlier, project, ideal_folder, maps_folder, day, target
     for kind, points in ready.items():
         draw_map(image.copy(), frame, kind, day, points, zones, targets[kind])
     return notes
+
+
+# ---------------------------------------------------------------- ноди
+
+def point_classes(nodes, placing):
+    """{номер ПП: один клас помилки або ''}, тож у сумах кожен ПП рахується раз.
+
+    Не на місці важливіше за стан ноди; якщо на ПП кілька нод, лишається важливіша помилка.
+    """
+    order, state = ["", *reversed(FAILS), "placing"], {}
+    for number, kind in nodes:
+        kind = "placing" if number in placing else kind
+        state[number] = max(state.get(number, ""), kind, key=order.index)
+    return state
+
+
+def node_points(nodes, live, dropped, staked, placing, active):
+    """Шари й легенда карти нод. Усі відсотки від ПП активної розстановки.
+
+    nodes: [(номер ПП, клас помилки з FAILS або '')]; placing: номери ПП з помилками
+    розміщення нод; live, dropped: {номер: точка} проєктних і випавших ПП;
+    staked: вибиті топографами ПП за цю дату або None;
+    active: номери ПП активної розстановки або None, якщо її не визначено.
+    """
+    state, known = point_classes(nodes, placing), active is not None
+    within = active if known else live.keys()
+    layers, places = {("lost", "N"): dict(dropped)}, {**(staked or {}), **dropped, **live}
+    for number, point in live.items():
+        if number in state:
+            layer = "outside" if number not in within else state[number] or "good"
+        elif known and number in active:
+            layer = "missing"
+        else:
+            layer = "all" if number in (staked or ()) else "plan"
+        layers.setdefault((layer, "N"), {})[number] = point
+    count = {s: len(layers.get((s, "N"), ())) for s in STATES}
+    critical = sum(count[k] for k in CRITICAL)
+    beyond = state.keys() - within
+    # на карті червоні всі, і поза активною розстановкою
+    layers["placing", "N"] = {n: places[n] for n in placing if n in places}
+
+    def text(number):
+        if not known:                        # від чого рахувати відсоток, невідомо
+            return [grouped(number)]
+        return [f"{grouped(number)} ({percents([number], len(active))[0]})"]
+
+    def plain(number, sure=True):
+        return [grouped(number) if sure else "–"]
+    topo_known = staked is not None          # без топоданих не знаємо, де точки вже вибито
+    table = [
+        ("Активна розстановка", "Active spread", None, text(len(active)) if known else ["–"]),
+        ("Ноди встановлено", "Deployed", None, text(count["good"] + critical + count["noise"])),
+        ("Ноди без помилок", "No errors", "good", text(count["good"])),
+        ("Критичні помилки", "Critical errors", "critical", text(critical)),
+        *((f"   {ua}", en, kind, text(count[kind])) for kind, (ua, en) in CRITICAL.items()),
+        (*FAILS["noise"], "noise", text(count["noise"])),
+        ("Ноди не встановлено", "Not deployed", "missing",
+         text(count["missing"]) if known else ["–"]),
+        None,                                # далі друга колонка легенди
+        ("Ноди поза активною", "Outside spread", "outside", plain(len(beyond), known)),
+        ("   з них не на місці", "Misplaced", "placing", plain(len(beyond & set(placing)))),
+        ("Проєктні ПП", "Planned", None, plain(len(live))),
+        ("Розбито, ноди немає", "Staked, no node", "all", plain(count["all"], topo_known)),
+        ("Ще не розбито", "Not staked yet", "plan", plain(count["plan"], topo_known)),
+        ("Випавші", "Dropped", "lost", plain(len(dropped))),
+    ]
+    notes = ["; ".join(f"{ua.strip()} {cells[0]}" for ua, _, _, cells in filter(None, table))]
+    if strange := len(state.keys() - live.keys()):
+        notes.append(f"ПП з нодами поза списком живих: {strange}, у відсотки не входять")
+    if hidden := len(set(placing) - places.keys()):
+        notes.append(f"помилки розміщення без відомих координат, не на карті: {hidden}")
+    if not known:
+        notes.append("активну розстановку не визначено, тому відсотків у легенді немає")
+    if not topo_known:
+        notes.append("немає придатного RPs_ALL за цю дату: розбиті й нерозбиті ПП не розділено")
+    return Points(layers, table, notes)
+
+
+def node_map(nodes, live, dropped, staked, placing, active, maps_folder, day, target):
+    """Карта стану нод за день у файл target. Повертає рядки для журналу."""
+    if not has_pillow():
+        raise MapError("не встановлено бібліотеку Pillow, програма пропонує її під час запуску")
+    points = node_points(nodes, live, dropped, staked, placing, active)
+    zones, notes = read_zones(maps_folder / "00_Zones")
+    frame = view([p[:2] for p in (*live.values(), *dropped.values())]
+                 + [p for rings in zones.get("01_Contour", ()) for p in rings[0]])
+    draw_map(background(basemap(maps_folder), *frame), frame, "NODES", day, points, zones, target)
+    return notes + points.notes

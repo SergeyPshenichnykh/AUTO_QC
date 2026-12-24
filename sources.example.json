@@ -13,7 +13,11 @@
       "receiver_radius": 30
     },
     "topo_copy_dir": "../03_Project/MESA_TOPO",
-    "control_dir": "../05_SPS/01_PROJECT_RPS"
+    "control_dir": "../05_SPS/01_PROJECT_RPS",
+    "control_counts": {
+      "живі": 0,
+      "випавші": 0
+    }
   },
   {
     "name": "Топозагін",
@@ -24,7 +28,13 @@
   {
     "name": "Quantum: стан вузлів",
     "remote_dir": "/Project/NodeStatus",
-    "local_dir": "../02_Field_Data/02_Quantum"
+    "local_dir": "../02_Field_Data/02_Quantum",
+    "check": "nodes",
+    "limits": {
+      "node_radius": 30,
+      "active_cover": 98.5,
+      "battery_low": 25
+    }
   },
   {
     "name": "Сейсмостанція",

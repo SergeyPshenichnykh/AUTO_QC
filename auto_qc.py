@@ -32,6 +32,7 @@ import alternates
 import daily
 import maps
 import mesa
+import nodes
 import topo
 import xlsx
 
@@ -509,8 +510,12 @@ def parse_date(text):
     return None
 
 
-# допуски ТЗ: ПЗ ± уздовж і ± упоперек лінії ПЗ, ПП: радіус, метри
-LIMITS = {"source_box": [20, 180], "receiver_radius": 30}
+# допуски ТЗ: ПЗ ± уздовж і ± упоперек лінії ПЗ, ПП: радіус, метри;
+# node_radius: найбільша відстань ноди за GPS від точки топографів;
+# active_cover: ПЗ можна відпрацювати, якщо ноди є на стількох % ПП його розстановки;
+# battery_low: заряд ноди, %, з якого й нижче батарея розряджена
+LIMITS = {"source_box": [20, 180], "receiver_radius": 30, "node_radius": 30, "active_cover": 98.5,
+          "battery_low": 25}
 
 MONTHS = [                               # початки назв: укр. | рос. | англ.
     "січ|янв|jan", "лют|фев|feb", "бер|мар|mar", "кві|апр|apr", "тра|май|мая|may",
@@ -826,6 +831,12 @@ def load_control(result):
         result["control"] = control_receivers(folder)
         missing = [k for k in ("живі", "випавші") if k not in result["control"]]
         problem = f"немає файлу .rps зі словом «{'» та «'.join(missing)}»" if missing else ""
+        for kind, (points, name) in result["control"].items():
+            fixed = result["source"]["counts"].get(kind)
+            if fixed and len(points) != fixed:   # список змінився без рішення QC
+                text = f"список «{kind}» {name}: ПП {len(points)}, а зафіксовано {fixed}"
+                say(f"  УВАГА, {text}")
+                result["critical"].append((1, text))
     except (OSError, ValueError, mesa.MesaError) as exc:
         problem = str(exc)
     if problem:
@@ -1140,6 +1151,87 @@ def check_topo(results, day, stamp):
     topo_copy(project, staked, day, stamp)
 
 
+def check_nodes(results, day, stamp):
+    """Перевіряє, де стоять ноди за файлом NodeStatus: випавші, проєктні й вибиті ПП."""
+    crew = next((r for r in results if r["source"]["check"] == "nodes"), None)
+    if not crew or not crew["chosen"]:
+        return
+    say("\nПЕРЕВІРКА QUANTUM")
+    limits = crew["source"]["limits"]
+    control = next((r["control"] for r in results if r["source"]["sps"]), {})
+    live, dropped = (control[k][0] if k in control else None for k in ("живі", "випавші"))
+    survey = next((r for r in results if r["source"]["check"] == "topo" and "files" in r), None)
+    try:
+        staked, no_staked = None, f"немає даних топозагону за {day:%d.%m.%Y}"
+        if survey:
+            staked, no_staked = nodes.staked_points(survey["source"]["out"] / day.isoformat(), day)
+            no_staked = "; ".join(filter(None, (no_staked, *survey["broken"])))
+        found, placed = nodes.check(crew["source"]["out"] / day.isoformat(), day, live, dropped,
+                               staked, no_staked, limits["node_radius"], limits["battery_low"])
+    except (OSError, ValueError, mesa.MesaError) as exc:
+        say(f"  ПОМИЛКА: {exc}")
+        not_checked(crew, f"перевірку даних Quantum перервано ({exc})", 1)
+        return
+    crew["remarks"] += found.notes
+    crew["info"] += found.info
+    crew["table"] += found.table
+    crew["skipped"] += found.skipped
+    crew["critical"] += found.critical
+    crew["done"] = found.done
+    say(f"  зауважень: {len(found.notes)}, критичних помилок: {len(found.critical)}")
+    if found.skipped:
+        say(f"  не перевірено: {'; '.join(found.skipped)}")
+    spread = placed and live and node_spread(crew, results, placed, live, day)
+    placing = {n.point for group, _, items in found.classes if group == nodes.PLACING
+               for n, _ in items or ()}
+    if placed:
+        crew["classes"] = ((nodes.spread_lines(spread, placed, placing, limits["active_cover"],
+                                               limits["battery_low"]) if spread else []) + nodes.class_lines(found))
+        crew["errors"] = nodes.error_book(found, staked, spread)
+    node_map(crew, placed, live, dropped, staked, placing, spread and spread.points, day, stamp)
+
+
+def node_spread(crew, results, placed, live, day):
+    """Активна розстановка за проєктом MESA цього дня; None і запис у звіт, якщо її немає."""
+    project = next((r for r in results if r["source"]["sps"]), None)
+    try:
+        if not project or not project["project"]:
+            raise mesa.MesaError(f"немає проєкту MESA за {day:%d.%m.%Y}")
+        spread = nodes.active_spread(project["project"], project["whole"], live,
+                                     {n.point for n in placed}, crew["source"]["limits"]["active_cover"])
+        if not spread.shots:
+            raise mesa.MesaError("жодного ПЗ ще не можна відпрацювати: ноди не покривають розстановку")
+        return spread
+    except (OSError, ValueError, mesa.MesaError) as exc:
+        say(f"  активну розстановку не визначено: {exc}")
+        crew["skipped"].append(f"активна розстановка і відсотки: {exc}")
+        return None
+
+
+def node_map(crew, placed, live, dropped, staked, placing, active, day, stamp):
+    """Карта стану нод: 04_Maps\\<дата>\\Node_Status_<дата>.jpg."""
+    say("\nКАРТА СТАНУ НОД")
+    if not placed:                           # про сам файл критична помилка вже є
+        say(f"  ПОМИЛКА, не побудовано: немає придатного NodeStatus за {day:%d.%m.%Y}")
+        return
+    target = MAPS / day.isoformat() / f"Node_Status_{day.isoformat()}.jpg"
+    fresh = target.with_name(f"{target.name}.part_{stamp}")
+    try:
+        if live is None or dropped is None:
+            raise maps.MapError("немає списків живих і випавших ПП від QC")
+        low = crew["source"]["limits"]["battery_low"]
+        for note in maps.node_map([(n.point, nodes.fail_class(n, low)) for n in placed], live,
+                                  dropped, staked, placing, active, MAPS, day, fresh):
+            say(f"  {note}")
+        replace_file(fresh, target, stamp)
+        say(f"  Карта: {target}")
+    except (OSError, ValueError, KeyError, maps.MapError, mesa.MesaError) as exc:
+        say(f"  ПОМИЛКА, карту не побудовано: {exc}")
+        crew["critical"].append((1, f"карту стану нод не побудовано: {exc}"))
+    finally:
+        fresh.unlink(missing_ok=True)        # лише власний недороблений файл
+
+
 def daily_report(results, day, stamp):
     """Щоденний звіт: дані топозагону у вкладці «Заповнювати»."""
     crew = next((r for r in results if r["source"]["check"] == "topo" and r["chosen"]), None)
@@ -1246,10 +1338,12 @@ def load_sources():
             # основні списки ПП: живі й випавші
             "control": ((BASE / item["control_dir"]).resolve()
                         if item.get("control_dir") else None),
+            # зафіксована кількість ПП у цих списках: {"живі": ..., "випавші": ...}
+            "counts": item.get("control_counts", {}),
             # сюди кладеться копія проєкту з координатами топозагону
             "topo_copy": ((BASE / item["topo_copy_dir"]).resolve()
                           if item.get("topo_copy_dir") else None),
-            "check": item.get("check", ""),      # "topo": перевіряти файли топозагону
+            "check": item.get("check", ""),      # "topo": файли топозагону, "nodes": NodeStatus
             "limits": {**LIMITS, **item.get("limits", {})},
         } for item in items]
     except FileNotFoundError:
@@ -1426,13 +1520,14 @@ def remark_blocks(results):
                                        else "усі передбачені перевірки виконано")]
     lines += [f"  {r['source']['name']}: {state(r)}" for r in results]
     lines += ["", "ЗАУВАЖЕННЯ ПО ПІДРОЗДІЛАХ",
-              "(зміст даних перевіряється лише для проєкту MESA і топозагону)"]
+              "(зміст даних перевіряється для проєкту MESA, топозагону і Quantum)"]
     for r in results:
         lines += ["", f"--- {r['source']['name']} ---"]
         lines += [f"  КРИТИЧНО: {text}" for _, text in sorted(r["critical"], key=lambda c: c[0])]
         if r["error"]:
             lines.append(f"  НЕ ПЕРЕВІРЕНО: {r['error']}")
             continue
+        lines += [f"  {text}" for text in r.get("classes", ())]
         content = checks_content(r["source"])
         skipped = r["skipped"] or ([] if r["done"] else ["програма не дійшла до цієї перевірки"])
         lines += [f"  {i}. {text}" for i, text in enumerate(r["remarks"], 1)]
@@ -1525,8 +1620,8 @@ def damaged(path, source):
     suffix = path.suffix.lower()
     if suffix not in (".xlsx", ".zip") or source["sps"] or not path.stat().st_size:
         return ""                            # архів MESA перевіряється під час розпакування
-    if source["check"] == "topo" and suffix == ".xlsx":
-        return ""                            # Bias і Daily_report читає перевірка топозагону
+    if source["check"] and suffix == ".xlsx":
+        return ""                            # ці файли читає перевірка топозагону чи Quantum
     try:
         with zipfile.ZipFile(path) as file:
             broken = file.testzip()
@@ -1623,6 +1718,11 @@ def remove_file(report):
     return report.with_name(report.stem + "_видалити_з_постплота.xlsx")
 
 
+def errors_file(report):
+    """Списки нод з помилками, аркуш на кожен клас, поруч зі звітом."""
+    return report.with_name(report.stem + "_помилки_нод.xlsx")
+
+
 def save_report(path, rows, results=(), place=0):
     """Зауваження вставляються у звіт після підсумку, на рядок place."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1635,6 +1735,8 @@ def save_report(path, rows, results=(), place=0):
         xlsx.write(beyond_file(path), beyond)
     for rows in filter(None, (r.get("remove") for r in results)):
         xlsx.write(remove_file(path), {"ПП на видалення": rows})
+    for book in filter(None, (r.get("errors") for r in results)):
+        xlsx.write(errors_file(path), book)
     if table:
         write_csv(path.with_name(path.stem + "_remarks.csv"),
                   ("підрозділ", "зауваження", "лінія/пікет", "подробиці"), table)
@@ -1692,12 +1794,13 @@ def process_day(server, sources, day):
                 not_checked(r, "файли за цю дату не скопійовано, дані на ПК можуть бути "
                                "неповні або старі", 1)
         check_topo(results, day, stamp)
+        check_nodes(results, day, stamp)
         survey_map(results, day, stamp)
         daily_report(results, day, stamp)
         if ready:
             say(f"\nЗавершено о {dt.datetime.now():%H:%M}. "
                 + (f"Помилок: {failed}" if failed else "Усі знайдені файли на ПК"))
-        say("Дані Quantum і станції за змістом ще не перевіряються.")
+        say("Дані станції за змістом ще не перевіряються.")
     except KeyboardInterrupt:
         say("\nПЕРЕРВАНО користувачем, копіювання неповне")
         raise
@@ -1708,6 +1811,8 @@ def process_day(server, sources, day):
         print(f"Звіт з кольорами, відкривається подвійним кліком: {report.with_suffix('.html')}")
         if remove_file(report).exists():
             print(f"ПП на видалення з постплота: {remove_file(report)}")
+        if errors_file(report).exists():
+            print(f"Ноди з помилками за класами: {errors_file(report)}")
         if beyond_file(report).exists():
             print(f"Точки поза допуском після розбивки: {beyond_file(report)}")
         if count := sum(len(r["critical"]) for r in results):    # видно без прокручування
