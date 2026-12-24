@@ -1,0 +1,8 @@
+# справжні налаштування: сервер, логін, пароль, шляхи
+config.json
+sources.json
+
+__pycache__/
+*.pyc
+Logs/
+Temp_Deleted/

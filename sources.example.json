@@ -1,0 +1,34 @@
+[
+  {
+    "name": "Проєкт MESA",
+    "remote_dir": "/Project/MESA",
+    "local_dir": "../03_Project/MESA",
+    "sps_dir": "../05_SPS",
+    "ideal_dir": "../05_SPS/00_SPS_IDEAL",
+    "limits": {
+      "source_box": [
+        20,
+        180
+      ],
+      "receiver_radius": 30
+    },
+    "topo_copy_dir": "../03_Project/MESA_TOPO",
+    "control_dir": "../05_SPS/01_PROJECT_RPS"
+  },
+  {
+    "name": "Топозагін",
+    "remote_dir": "/Project/Topo",
+    "local_dir": "../02_Field_Data/01_Topo",
+    "check": "topo"
+  },
+  {
+    "name": "Quantum: стан вузлів",
+    "remote_dir": "/Project/NodeStatus",
+    "local_dir": "../02_Field_Data/02_Quantum"
+  },
+  {
+    "name": "Сейсмостанція",
+    "remote_dir": "/Project/Station",
+    "local_dir": "../02_Field_Data/03_Station"
+  }
+]

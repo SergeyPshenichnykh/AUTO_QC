@@ -1,0 +1,770 @@
+# -*- coding: utf-8 -*-
+"""Карти для щоденного звіту: прогрес топографічної зйомки, окремо ПП і ПЗ.
+
+Підкладка: єдине зображення .jpg з файлом прив'язки .jgw у папці 04_Maps (UTM 36N,
+та сама система, що в SPS і файлах топозагону). Підкладка лише читається.
+Контур площі, охоронні й буферні зони: усі файли .kmz або .kml з папок ZONES.
+Для малювання потрібна бібліотека Pillow.
+"""
+import datetime as dt
+import importlib
+import math
+import subprocess
+import sys
+import zipfile
+from collections import namedtuple
+from xml.etree import ElementTree
+
+import mesa
+import topo
+import xlsx
+
+SIZE = (3240, 2000)          # пікселів, сама карта; легенда додається під нею
+PROJECT_RPS = "01_PROJECT_RPS"     # папка в 05_SPS з файлами живих і випавших ПП
+# значки в легенді, пікселів: розміри, пропорції й крок за зразком замовника
+CONTOUR_SIGN = (88, 62)      # контур площі, не більший за це
+ZONE_SIGN = (76, 32)         # охоронна й буферна зони
+ZONE_STEP = 54               # між центрами сусідніх значків
+MARGIN = 550                 # м від крайніх пунктів до краю карти
+FADE = 0.25                  # наскільки освітлити підкладку, щоб пункти читалися
+QUALITY = 85
+SCALE_BAR = 5                # км
+BLACK, WHITE = (0, 0, 0), (255, 255, 255)
+MAGENTA = (255, 0, 255)
+RED = (255, 0, 0)
+AGAIN = (150, 255, 70)          # салатовий
+PLACE = "Назва родовища"
+
+# edge: колір обводки або None, width: її товщина в пікселях карти
+Style = namedtuple("Style", "fill diameter shape edge width", defaults=(None, 0))
+Kind = namedtuple("Kind", "title short every color groups")
+# вид карти: назва, скорочення, через скільки номерів підписувати лінії (ПП кожна п'ята,
+# ПЗ кожна третя: номери сусідніх ліній різняться на 2 і на 8), колір підписів,
+# стовпці легенди {група: назва}
+KINDS = {
+    "RPs": Kind("Карта прогресу розбивки ПП / Receiver Points Staking Progress", "ПП", 10,
+                (0, 60, 160), {"R": ""}),
+    "SPs": Kind("Карта прогресу розбивки ПЗ / Source Points Staking Progress", "ПЗ", 24,
+                (150, 70, 0), {"E": "Вибухові / Explosive", "S": "Вібраційні / Vibro"}),
+}
+STATES = ("plan", "all", "day", "lost", "restored", "moved")     # порядок малювання: пізніші зверху
+# група R: пункти прийому, кружки; E: вибухові ПЗ, трикутники; S: вібраційні ПЗ, квадрати.
+# Кольори не повторюють червоного й помаранчевого зон. Розбитих раніше тисячі, тому вони
+# дрібні й без обводки, випавші майже такі самі, а повторні й добові більші й обведені
+STYLES = {
+    ("plan", "R"): Style((70, 85, 95), 5, "circle"),
+    ("all", "R"): Style((25, 70, 200), 8, "circle"),
+    ("day", "R"): Style((0, 255, 255), 15, "circle", BLACK, 1),
+    ("plan", "E"): Style((130, 20, 170), 7, "triangle"),
+    ("all", "E"): Style((165, 20, 225), 14, "triangle", BLACK, 1),
+    ("day", "E"): Style(MAGENTA, 20, "triangle", BLACK, 1),
+    ("plan", "S"): Style((0, 70, 150), 5, "square"),
+    ("all", "S"): Style((0, 85, 240), 11, "square", BLACK, 1),
+    ("day", "S"): Style((0, 255, 255), 16, "square", BLACK, 1),
+    ("restored", "R"): Style(AGAIN, 20, "circle", BLACK, 2),
+    ("restored", "E"): Style(AGAIN, 25, "triangle", BLACK, 2),
+    ("restored", "S"): Style(AGAIN, 19, "square", BLACK, 2),
+    ("moved", "R"): Style(AGAIN, 20, "circle", RED, 2),
+    ("moved", "E"): Style(AGAIN, 25, "triangle", RED, 2),
+    ("moved", "S"): Style(AGAIN, 19, "square", RED, 2),
+    # дрібні, з чорною обводкою: під випавшими має бути видно зону, через яку вони
+    # випали. На карті ПЗ випавших немає
+    ("lost", "R"): Style((255, 235, 0), 14, "circle", BLACK, 1.75),
+}
+SIGN = 38                       # пікселів, найбільша позначка пункту в легенді
+# sign: насиченість зразка в легенді, %, більша за заливку на карті, щоб колір читався
+Zone = namedtuple("Zone", "text line width fill sign")
+# папка в 04_Maps\00_Zones: як малювати всі .kmz з неї; fill: непрозорість заливки, %;
+# width: товщина контуру, 0 = без контуру
+ZONES = {
+    "03_Buffer": Zone("Буферна зона / Buffer zone", (255, 130, 0), 0, 24, 32),
+    "02_Protected": Zone("Охоронна зона / Protection zone", (225, 0, 0), 0, 28, 38),
+    "01_Contour": Zone("Контур площі робіт / Survey area", (0, 170, 0), 9, 0, 0),
+}
+FONTS = {False: ("arial.ttf", "LiberationSans-Regular.ttf", "DejaVuSans.ttf"),
+         True: ("arialbd.ttf", "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf")}
+
+
+class MapError(Exception):
+    """Причина, з якої карту не побудовано."""
+
+
+# ---------------------------------------------------------------- Pillow
+
+def has_pillow():
+    importlib.invalidate_caches()
+    try:
+        importlib.import_module("PIL.Image")
+        return True
+    except ImportError:
+        return False
+
+
+def offer_pillow(yes):
+    """Один раз пропонує встановити Pillow; без неї решта програми працює."""
+    if has_pillow() or not yes("Для карт потрібна безкоштовна бібліотека Pillow. "
+                               "Встановити її зараз (потрібен інтернет)?"):
+        return
+    subprocess.run([sys.executable, "-m", "pip", "install", "pillow"])
+    if not has_pillow():
+        print("Pillow поки не видно. Якщо помилок вище немає, перезапустіть програму; "
+              "решта перевірок працює і без карт.")
+
+
+# ---------------------------------------------------------------- підкладка
+
+def basemap(folder):
+    """(шлях до зображення, розмір пікселя, X і Y лівого верхнього кута)."""
+    found = [p for p in sorted(folder.glob("*.jgw")) if p.with_suffix(".jpg").is_file()]
+    if len(found) != 1:
+        raise MapError(f"у {folder} має бути рівно одна підкладка .jpg з файлом .jgw, "
+                       f"а є {len(found)}")
+    try:
+        dx, turn1, turn2, dy, x, y = map(float, found[0].read_text().split())
+    except ValueError:
+        raise MapError(f"незрозумілий файл прив'язки {found[0].name}")
+    if turn1 or turn2 or dx <= 0 or abs(dx + dy) > 1e-9:
+        raise MapError(f"підкладка {found[0].name} повернута або має неквадратні пікселі")
+    return found[0].with_suffix(".jpg"), dx, x - dx / 2, y + dx / 2
+
+
+def view(points):
+    """Межі карти в метрах (захід, північ) і метрів у пікселі."""
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    step = max((max(xs) - min(xs) + 2 * MARGIN) / SIZE[0],
+               (max(ys) - min(ys) + 2 * MARGIN) / SIZE[1])
+    return ((max(xs) + min(xs) - step * SIZE[0]) / 2,
+            (max(ys) + min(ys) + step * SIZE[1]) / 2, step)
+
+
+def background(base, west, north, step):
+    from PIL import Image
+    path, pixel, left, top = base
+    limit, Image.MAX_IMAGE_PIXELS = Image.MAX_IMAGE_PIXELS, None   # підкладка своя, велика
+    try:
+        with Image.open(path) as image:
+            full = image.size
+            shrink = max(1, int(step / pixel))
+            # JPEG одразу розкривається зменшеним у 2, 4 або 8 разів: швидко і мало пам'яті
+            image.draft("RGB", (full[0] // shrink, full[1] // shrink))
+            image = image.convert("RGB")
+    finally:
+        Image.MAX_IMAGE_PIXELS = limit
+    ratio = full[0] / image.size[0] * pixel          # м у пікселі зменшеної підкладки
+    box = [(west - left) / ratio, (top - north) / ratio]
+    box += [box[0] + SIZE[0] * step / ratio, box[1] + SIZE[1] * step / ratio]
+    inside = (max(0, box[0]), max(0, box[1]), min(image.size[0], box[2]), min(image.size[1], box[3]))
+    if inside[0] >= inside[2] or inside[1] >= inside[3]:
+        raise MapError(f"підкладка {path.name} не покриває площу робіт")
+    place = [round((v - box[i % 2]) * ratio / step) for i, v in enumerate(inside)]
+    canvas = Image.new("RGB", SIZE, WHITE)           # поза підкладкою лишається біле
+    canvas.paste(image.resize((place[2] - place[0], place[3] - place[1]),
+                              Image.Resampling.LANCZOS, box=inside), place[:2])
+    return Image.blend(canvas, Image.new("RGB", SIZE, WHITE), FADE)
+
+
+# ---------------------------------------------------------------- зони з KMZ
+
+def utm36(longitude, latitude):
+    """WGS84, градуси -> UTM 36N, м (ряди Крюгера, похибка менша за міліметр)."""
+    n = 1 / (2 * 298.257223563 - 1)
+    radius = 6378137 / (1 + n) * (1 + n ** 2 / 4 + n ** 4 / 64)
+    phi, lam = math.radians(latitude), math.radians(longitude - 33)
+    e = 2 * math.sqrt(n) / (1 + n)
+    t = math.sinh(math.atanh(math.sin(phi)) - e * math.atanh(e * math.sin(phi)))
+    xi, eta = math.atan2(t, math.cos(lam)), math.asinh(math.sin(lam) / math.hypot(t, math.cos(lam)))
+    series = (n / 2 - 2 * n ** 2 / 3 + 5 * n ** 3 / 16, 13 * n ** 2 / 48 - 3 * n ** 3 / 5,
+              61 * n ** 3 / 240)
+    east = eta + sum(a * math.cos(2 * j * xi) * math.sinh(2 * j * eta)
+                     for j, a in enumerate(series, 1))
+    north = xi + sum(a * math.sin(2 * j * xi) * math.cosh(2 * j * eta)
+                     for j, a in enumerate(series, 1))
+    return 500000 + 0.9996 * radius * east, 0.9996 * radius * north
+
+
+def read_polygons(path):
+    """Полігони з .kmz або .kml: [[зовнішнє кільце, отвір, ...]], координати UTM 36N."""
+    if path.suffix.lower() == ".kmz":
+        with zipfile.ZipFile(path) as z:
+            texts = [z.read(n) for n in z.namelist() if n.lower().endswith(".kml")]
+    else:
+        texts = [path.read_bytes()]
+    result = []
+    for text in texts:
+        for polygon in ElementTree.fromstring(text).iterfind(".//{*}Polygon"):
+            rings = []
+            for side in ("outerBoundaryIs", "innerBoundaryIs"):
+                for ring in polygon.iterfind(f"{{*}}{side}//{{*}}coordinates"):
+                    rings.append([utm36(*map(float, c.split(",")[:2])) for c in ring.text.split()])
+            if rings:
+                result.append(rings)
+    return result
+
+
+def read_zones(folder):
+    """({ключ зі ZONES: полігони}, [зауваження]); без файлів карта будується без зон."""
+    zones, notes = {}, []
+    for name, zone in ZONES.items():
+        paths = [p for p in sorted((folder / name).glob("*")) if p.suffix.lower() in (".kmz", ".kml")]
+        try:
+            zones[name] = [polygon for p in paths for polygon in read_polygons(p)]
+        except (OSError, ValueError, TypeError, zipfile.BadZipFile, ElementTree.ParseError) as exc:
+            notes.append(f"{zone.text}: файл не прочитано ({exc})")
+            continue
+        if not zones[name]:
+            notes.append(f"{zone.text}: немає полігонів у {folder / name}")
+    return zones, notes
+
+
+def zone_fill(image, zones, place):
+    """Напівпрозора заливка зон, під пунктами. Повертає нове зображення."""
+    from PIL import Image, ImageChops, ImageDraw
+    for name, zone in ZONES.items():
+        if not zone.fill:
+            continue
+        mask = Image.new("L", image.size)
+        for rings in zones.get(name, ()):
+            one = Image.new("L", image.size)
+            draw = ImageDraw.Draw(one)
+            for i, ring in enumerate(rings):
+                draw.polygon([place(p) for p in ring], fill=0 if i else 255)
+            mask = ImageChops.lighter(mask, one)
+        image.paste(zone.line, mask=mask.point(lambda v, part=zone.fill: v * part // 100))
+    return image
+
+
+def zone_lines(draw, zones, place):
+    """Контури з білою облямівкою для зон, у яких задано товщину."""
+    for name, zone in ZONES.items():
+        if not zone.width:
+            continue
+        for rings in zones.get(name, ()):
+            for ring in rings:
+                line = [place(p) for p in ring]
+                draw.line(line, fill=WHITE, width=zone.width + 6, joint="curve")
+                draw.line(line, fill=zone.line, width=zone.width, joint="curve")
+
+
+# ---------------------------------------------------------------- малювання
+
+def font(size, bold=False):
+    from PIL import ImageFont
+    for name in FONTS[bold]:
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    raise MapError("не знайдено шрифт Arial")
+
+
+def dot(style, scale=1):
+    """Позначка пункту з контуром і згладженим краєм."""
+    from PIL import Image, ImageDraw
+    size, fine = round(style.diameter * scale) + 2, 8
+    stamp = Image.new("RGBA", (size * fine, size * fine), (*(style.edge or style.fill), 0))
+    draw = ImageDraw.Draw(stamp)
+    low, high, middle = fine, (size - 1) * fine - 1, size * fine / 2
+    look = {"fill": (*style.fill, 255), "width": round(fine * scale * style.width),
+            "outline": style.edge and (*style.edge, 255)}
+    if style.shape == "circle":
+        draw.ellipse((low, low, high, high), **look)
+    elif style.shape == "square":
+        inset = size * fine * 0.06           # щоб квадрат не здавався більшим за кружок
+        draw.rectangle((low + inset, low + inset, high - inset, high - inset), **look)
+    else:
+        draw.polygon([(middle, low), (high, high - fine), (low, high - fine)], **look)
+    return stamp.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def line_labels(draw, points, every, color, place):
+    """Номери ліній біля обох кінців лінії; де тісно, номер відсунуто далі вздовж лінії."""
+    lines = {}
+    for number in points:
+        line, station = mesa.split(number)
+        lines.setdefault(line, []).append(station)
+    first, face, taken = min(lines), font(24, bold=True), []
+
+    def box(at, text):
+        half = face.getlength(text) / 2 + 4
+        return at[0] - half, at[1] - 13, at[0] + half, at[1] + 13
+
+    def free(new):
+        return (new[0] > 0 and new[1] > 0 and new[2] < SIZE[0] and new[3] < SIZE[1]
+                and not any(new[0] < old[2] and old[0] < new[2] and new[1] < old[3]
+                            and old[1] < new[3] for old in taken))
+
+    ends = []
+    for line, stations in lines.items():
+        if (line - first) % every or len(stations) < 2:
+            continue
+        low, high = (place(points[line * 10000 + s]) for s in (min(stations), max(stations)))
+        length = math.dist(low, high) or 1
+        for here, other in ((low, high), (high, low)):
+            ends.append((line, here, [(a - b) / length for a, b in zip(here, other)]))
+    # спершу лінії, від яких номери сусідніх відсуваються вбік: тоді вони стають через один
+    ends.sort(key=lambda end: end[0] if end[2][0] > 0 else -end[0])
+    for line, here, out in ends:
+        spots = [[a + b * away for a, b in zip(here, out)] for away in range(34, 130, 4)]
+        at = next((spot for spot in spots if free(box(spot, str(line)))), None)
+        if at is None:                       # місця немає: краще без номера, ніж нечитабельно
+            continue
+        taken.append(box(at, str(line)))
+        draw.text(at, str(line), font=face, fill=color, anchor="mm",
+                  stroke_width=3, stroke_fill=WHITE)
+
+
+def panel(draw, box):
+    draw.rectangle(box, fill=WHITE, outline=BLACK, width=3)
+
+
+def contour_sign(draw, zone, polygons, x, y):
+    """Знак легенди: справжній контур площі, зменшений зі збереженням пропорцій."""
+    rings = [ring for polygon in polygons for ring in polygon]
+    east, north = zip(*(p[:2] for ring in rings for p in ring))
+    width = 3                                # лінія теж має вміститися в розмір значка
+    scale = min((CONTOUR_SIGN[0] - width) / (max(east) - min(east)),
+                (CONTOUR_SIGN[1] - width) / (max(north) - min(north)))
+    center = (max(east) + min(east)) / 2, (max(north) + min(north)) / 2
+    for ring in rings:
+        line = [(x + (p[0] - center[0]) * scale, y - (p[1] - center[1]) * scale) for p in ring]
+        draw.line([*line, line[0], line[1]], fill=zone.line, width=width, joint="curve")
+
+
+def with_legend(image, kind, table, zones):
+    """Додає під карту смугу: таблиця чисел ліворуч, зони праворуч.
+
+    Карти йдуть у рапорт: жодних приміток про розрахунки чи брак даних тут не має бути,
+    усе таке пишеться лише в журнал програми.
+
+    Шаблон сталий: рядки, значки й ширини стовпців однакові за будь-яку дату, міняються
+    лише числа; чого не знаємо, те тире.
+
+    table: [(назва, English, стан або None, [текст для кожного стовпця])].
+    """
+    from PIL import Image, ImageDraw
+    face, bold, small = font(38), font(38, bold=True), font(32)
+    row, pad, groups = 56, 36, KINDS[kind].groups
+    marks = [None, *groups] if len(groups) > 1 else list(groups)
+    first = pad + max(bold.getlength(f"{ua} ") + small.getlength(f"/ {en}")
+                      for ua, en, _, _ in table) + 50
+    widths = [90 + bold.getlength("88 888 (88,8%)")] * len(marks)
+    most = max(len(k.groups) for k in KINDS.values()) + 1       # стовпців на карті ПЗ
+    side = round(first + most * widths[0] + 30)      # зони на обох картах на тому самому місці
+    several = len(marks) > 1
+    height = 2 * 24 + row * (len(table) + several)
+    whole = Image.new("RGB", (SIZE[0], SIZE[1] + height), WHITE)
+    whole.paste(image, (0, 0))
+    draw = ImageDraw.Draw(whole)
+    draw.rectangle((0, SIZE[1], SIZE[0] - 1, SIZE[1] + height - 1), outline=BLACK, width=3)
+    draw.line((side, SIZE[1], side, SIZE[1] + height), fill=BLACK, width=3)
+    top = SIZE[1] + 24 + row // 2
+    if several:
+        x = first
+        for group, width in zip(marks, widths):
+            draw.text((x + 50, top), groups[group] if group else "Усього / Total", font=small,
+                      fill=BLACK, anchor="lm")
+            x += width
+        top += row
+    for i, (ua, en, state, cells) in enumerate(table):
+        y = top + i * row
+        if i % 2 == 0:
+            draw.rectangle((4, y - row // 2, side - 3, y + row // 2), fill=(240, 243, 248))
+        draw.text((pad, y), ua, font=bold, fill=BLACK, anchor="lm")
+        draw.text((pad + bold.getlength(f"{ua} "), y), f"/ {en}", font=small, fill=(90, 90, 90),
+                  anchor="lm")
+        x = first
+        for group, width, cell in zip(marks, widths, cells):
+            signs = [group] if group else []
+            if state in ("restored", "moved") and several:     # число лише загальне, тож обидва значки біля нього
+                signs = [] if group else list(groups)
+            for j, sign in enumerate(reversed(signs) if state else ()):
+                style = STYLES[state, sign]
+                stamp = dot(style, min(1.9, SIGN / style.diameter))
+                whole.paste(stamp, (round(x + 24 - 40 * j - stamp.width / 2),
+                                    y - stamp.height // 2), stamp)
+            draw.text((x + 50, y), cell, font=bold, fill=BLACK, anchor="lm")
+            x += width
+    half = ZONE_SIGN[0] // 2, ZONE_SIGN[1] // 2
+    middle, y = side + pad + CONTOUR_SIGN[0] // 2, SIZE[1] + 24 + CONTOUR_SIGN[1] // 2
+    for name in reversed([n for n in ZONES if zones.get(n)]):
+        zone = ZONES[name]
+        if zone.fill:
+            color = tuple(255 - (255 - c) * zone.sign // 100 for c in zone.line)
+            draw.rectangle((middle - half[0], y - half[1], middle + half[0], y + half[1]), fill=color)
+        else:
+            contour_sign(draw, zone, zones[name], middle, y)
+        draw.text((side + pad + CONTOUR_SIGN[0] + 24, y), zone.text, font=face, fill=BLACK,
+                  anchor="lm")
+        y += ZONE_STEP
+    return whole
+
+
+def title(draw, kind, day):
+    big, small = font(44, bold=True), font(32)
+    text, second = KINDS[kind].title, f"{PLACE}, {day:%d.%m.%Y}"
+    width = max(big.getlength(text), small.getlength(second)) + 60
+    panel(draw, (0, 0, width, 124))
+    draw.text((30, 42), text, font=big, fill=BLACK, anchor="lm")
+    draw.text((30, 92), second, font=small, fill=BLACK, anchor="lm")
+
+
+def north_arrow(draw):
+    x, width = SIZE[0] - 1, 120
+    panel(draw, (x - width, 0, x, 170))
+    middle = x - width // 2
+    draw.text((middle, 30), "N", font=font(38, bold=True), fill=BLACK, anchor="mm")
+    draw.polygon([(middle, 54), (middle - 28, 150), (middle, 128)], fill=BLACK)
+    draw.polygon([(middle, 54), (middle + 28, 150), (middle, 128)], fill=WHITE, outline=BLACK)
+
+
+def scale_bar(draw, step):
+    part, face = 1000 / step, font(27)
+    left = SIZE[0] - part * SCALE_BAR - 80
+    top = SIZE[1] - 92
+    panel(draw, (left - 40, top, SIZE[0] - 1, SIZE[1] - 1))
+    for km in range(SCALE_BAR + 1):
+        x = left + km * part
+        if km < SCALE_BAR:
+            draw.rectangle((x, top + 52, x + part, top + 68), outline=BLACK, width=2,
+                           fill=WHITE if km % 2 else BLACK)
+        draw.text((x, top + 30), f"{km} км" if km == SCALE_BAR else str(km),
+                  font=face, fill=BLACK, anchor="mm")
+
+
+def grouped(number):
+    return f"{number:,}".replace(",", " ")
+
+
+def percents(parts, whole):
+    """(відсоток суми, [відсотки частин]) від whole, з точністю до десятих.
+
+    Частини округлено так, щоб показані відсотки в сумі давали показаний відсоток суми.
+    """
+    def text(tenths):
+        return f"{tenths / 10:.1f}%".replace(".", ",").replace(",0%", "%")
+    total = (2000 * sum(parts) + whole) // (2 * whole)
+    tenths = [1000 * n // whole for n in parts]
+    by_rest = sorted(range(len(parts)), key=lambda i: -(1000 * parts[i] % whole))
+    for i in by_rest[:total - sum(tenths)]:
+        tenths[i] += 1
+    return text(total), [text(n) for n in tenths]
+
+
+def draw_map(image, frame, kind, day, points, zones, target):
+    """Малює пункти, зони й оформлення на підкладці image і зберігає у файл target."""
+    from PIL import ImageDraw
+    west, north, step = frame
+
+    def place(p):
+        return (p[0] - west) / step, (north - p[1]) / step
+
+    image = zone_fill(image, zones, place)
+    draw = ImageDraw.Draw(image)
+    zone_lines(draw, zones, place)
+    whole = {n: p for layer in points.layers.values() for n, p in layer.items()}
+    line_labels(draw, whole, KINDS[kind].every, KINDS[kind].color, place)
+    for state in STATES:                     # пункти поверх зон, контуру й підписів ліній
+        for group in KINDS[kind].groups:
+            if not (layer := points.layers.get((state, group))):
+                continue
+            stamp = dot(STYLES[state, group])
+            half = stamp.width / 2
+            for point in layer.values():
+                x, y = place(point)
+                image.paste(stamp, (round(x - half), round(y - half)), stamp)
+    title(draw, kind, day)
+    north_arrow(draw)
+    scale_bar(draw, step)
+    draw.rectangle((0, 0, SIZE[0] - 1, SIZE[1] - 1), outline=BLACK, width=3)
+    image = with_legend(image, kind, points.table, zones)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    image.save(target, "JPEG", quality=QUALITY, subsampling=0, dpi=(300, 300))
+
+
+# ---------------------------------------------------------------- дані
+
+# шари карти, таблиця легенди, рядки для журналу програми
+Points = namedtuple("Points", "layers table notes")
+
+
+def read_or_empty(reader, path):
+    """Про пошкоджений файл пише перевірка топозагону; карта будується без нього."""
+    try:
+        return reader(path)
+    except Exception:
+        return {}
+
+
+def number_in(row, at):
+    """Число з графи; у Daily_report трапляється й сторонній текст."""
+    return int(row[at]) if isinstance(row.get(at), float) else 0
+
+
+def daily_totals(files, day):
+    """З Daily_report: {вид: {графа: (за проєкт, за добу)}}, графи new, restored, moved."""
+    def reader(path):
+        book = xlsx.read(path)
+        today = topo.daily_row(book, day)        # заодно перевіряє форму звіту
+        rows = next(r for name, r in book.items() if name.startswith("Топо"))
+        rows = [r for r in rows if (date := xlsx.as_date(r.get(0))) and date <= day]
+        if today is None:
+            return {}
+
+        def moved(kind, row):
+            value = number_in(row, topo.DAILY[kind]["again"][0])
+            return value or (topo.moved_sources(row) if kind == "SPs" else 0)
+        result = {}
+        for kind, restored in (("RPs", 11), ("SPs", 21)):      # графи «Відновлення»
+            new = topo.DAILY[kind]["new"][0]
+            result[kind] = {
+                "new": (sum(number_in(r, new) for r in rows), number_in(today, new)),
+                "restored": (sum(number_in(r, restored) for r in rows), number_in(today, restored)),
+                "moved": (sum(moved(kind, r) for r in rows), moved(kind, today))}
+        return result
+    return read_or_empty(reader, files["daily"]) if "daily" in files else {}
+
+
+def dropped(files):
+    """Випавші пункти з усіх аркушів «Випавші» у Bias: {вид: {номер: дескриптор}}."""
+    result = {"RPs": {}, "SPs": {}}
+    for name, rows in (read_or_empty(xlsx.read, files["bias"]) if "bias" in files else {}).items():
+        if name.lower().startswith("випавші"):
+            for row in rows:
+                if number := next((n for v in row.values() if (n := topo.whole_number(v))), None):
+                    kind = "RPs" if "_R" in name.upper() else "SPs"
+                    result[kind][number] = str(row.get(0, "")).strip().upper()
+    return result
+
+
+def project_receivers(folder):
+    """Основа розрахунків для ПП, два файли QC: (проєктні живі, випавші) або None."""
+    found = []
+    for word in ("живі", "випавші"):
+        paths = [p for p in sorted(folder.glob("*")) if p.suffix.lower() == ".rps"
+                 and word in p.name.lower()]
+        if len(paths) != 1:
+            return None
+        found.append(mesa.read_points(paths[0], "R")[0])
+    return found
+
+
+def group_of(kind, code):
+    """Група за кодом топозагону (S, E) або проєкту MESA (V1, E1)."""
+    if kind == "RPs":
+        return "R"
+    return "E" if code[:1] in ("E", "Е") else "S"      # латинська або кирилична літера
+
+
+def restored_points(redone, daily):
+    """Номери повторних пунктів, які відновлено; решту перекоординовано.
+
+    redone: {номер: зміщення від попередніх координат, м}. Файли топозагону стану не
+    називають, тож кількості беремо з Daily_report. Якщо того дня було і те, і те, то
+    відновленими вважаємо пункти з найменшим зміщенням: їх ставлять на старе місце.
+    """
+    moved = daily["moved"][1] if daily else len(redone)
+    if daily and not daily["restored"][1]:
+        moved = len(redone)
+    by_shift = sorted(redone, key=redone.get)
+    return set(by_shift[:max(0, len(redone) - moved)])
+
+
+def listed(numbers, most=10):
+    """Номери пунктів для журналу; довгий перелік обрізаємо."""
+    numbers = sorted(numbers)
+    rest = f" і ще {len(numbers) - most}" if len(numbers) > most else ""
+    return ", ".join(map(mesa.label, numbers[:most])) + rest
+
+
+def split_points(kind, files, before, adjoining, planned, ideal, gone, daily):
+    """Ділить пункти за станом і групою та рахує числа для легенди.
+
+    before: файл ALL за попередню дату або None: пункт, який у ньому вже був,
+    а сьогодні є у файлі за день, перекоординовано або відновлено.
+    adjoining: чи before саме за вчора. Тоді за добу розбито все, чого в ньому не було,
+    навіть якщо топографи не внесли пункт у файл за день; так само рахує Daily_report.
+    Інакше різниця загальних файлів охопила б кілька днів, тож беремо лише файл за день.
+    planned: проєктні пункти; gone: {номер випавшого: дескриптор}; daily: з daily_totals.
+    Випавші не входять ні до розбитих, ні до залишку.
+    """
+    layers, notes, short = {}, [], KINDS[kind].short
+
+    def group(number, code):
+        """Тип, як запроєктовано; код топозагону лише для пунктів, яких немає в проєкті."""
+        design = planned.get(number) or ideal.get(number)
+        return group_of(kind, design.code if design else code)
+
+    def add(state, number, point, code):
+        layers.setdefault((state, group(number, code)), {})[number] = point
+
+    today = topo.read_staked(files[kind, "day"])[0] if (kind, "day") in files else {}
+    everyone = {**topo.read_staked(files[kind, "all"])[0], **today}
+    total = {n: p for n, p in everyone.items() if n not in gone}
+    old = topo.read_staked(before)[0] if before else {}
+    for number, point in total.items():
+        add("all", number, point, point.code)
+    redone = {n: math.dist(p[:2], old[n][:2]) for n, p in today.items()
+              if n in old and n not in gone}
+    restored = restored_points(redone, daily)
+    for number in redone:
+        add("restored" if number in restored else "moved", number, today[number],
+            today[number].code)
+    fresh = {n: p for n, p in (everyone if adjoining else today).items()
+             if n not in old and n not in gone}
+    for number, point in fresh.items():
+        add("day", number, point, point.code)
+    if absent := fresh.keys() - today.keys():
+        notes.append(f"{short}: за добу враховано нові пункти із загального файла, яких немає "
+                     f"у файлі за день ({len(absent)}): {listed(absent)}")
+    if before and not adjoining:
+        notes.append(f"{short}: попередні дані топозагону не за вчора, тому за добу пораховано "
+                     "лише пункти з файла за день")
+    if before and daily and len(fresh) != daily["new"][1]:
+        notes.append(f"{short}: розбито за добу на карті {len(fresh)}, а за Daily_report "
+                     f"{daily['new'][1]}")
+    for number, mark in gone.items() if kind == "RPs" else ():
+        known = everyone.get(number) or planned.get(number)
+        if point := known or ideal.get(number):
+            add("lost", number, point, known.code if known else mark)
+    for number, point in planned.items():
+        if number not in total and number not in gone:
+            add("plan", number, point, point.code)
+
+    groups = KINDS[kind].groups
+    plan = {g: sum(group_of(kind, p.code) == g for p in planned.values()) for g in groups}
+    count = {s: {g: len(layers.get((s, g), {})) for g in groups} for s in STATES}
+    several = len(groups) > 1
+
+    def cells(values, share=True):
+        """Тексти стовпців: усього (якщо груп кілька) і для кожної групи.
+
+        Усі відсотки від усіх проєктних пунктів, тож типи в сумі дають «Усього».
+        """
+        numbers = [values[g] for g in groups]
+        texts = [grouped(n) for n in (sum(numbers), *numbers)]
+        if share and planned:
+            total, parts = percents(numbers, len(planned))
+            texts = [f"{text} ({part})" for text, part in zip(texts, (total, *parts))]
+        return texts if several else texts[1:]
+
+    again = len(redone)
+    repeated = len(today) - daily["new"][1] if daily and (kind, "day") in files else again
+    blank = [""] * (len(groups) if several else 0)
+    unknown = ["–"] * (len(groups) + several)
+
+    # склад рядків не залежить від даних: чого не знаємо, те тире, а причина в журналі.
+    # спершу рядки з відсотками, усі від усіх проєктних, потім рядки без відсотків
+    table = []
+    table.append((f"Проєктні {short}", "Planned", None, cells(plan) if planned else unknown))
+    table.append(("Розбито за проєкт", "Staked to date", "all", cells(count["all"])))
+    today_cells = cells(count["day"])
+    if not before and repeated > 0:          # повторних не відрізнити: число з Daily_report
+        new = daily["new"][1]
+        share = f" ({percents([new], len(planned))[0]})" if planned else ""
+        today_cells = [grouped(new) + share] + unknown[1:]
+        notes.append(f"{short}: повторно розбиті ({repeated}) кольором не виділено, бо на ПК "
+                     "немає даних топозагону за попередню дату. Введіть спершу її, потім цю")
+    if (kind, "day") not in files and (not daily or any(counts[1] for counts in daily.values())):
+        # нуль без файла за день ще не означає, що роботи не було
+        notes.append(f"{short}: НЕМАЄ файла за день, повторні пункти на карті не позначено")
+        if not adjoining:
+            today_cells = unknown
+    table.append(("Розбито за добу", "Staked today", "day", today_cells))
+    table.append(("Залишилось розбити", "Remaining", "plan",
+                  cells(count["plan"]) if planned else unknown))
+    if kind == "RPs":
+        table.append(("Випавші", "Dropped", "lost", cells(count["lost"])))
+    # відновлені й перекоординовані: лише загальні числа з Daily_report. За типами їх за
+    # проєкт не розділити
+    for at, period, english in ((0, "за проєкт", "to date"), (1, "за добу", "today")):
+        for ua, en, key in (("Відновлено", "Restored", "restored"),
+                            ("Перекоординовано", "Re-surveyed", "moved")):
+            number = grouped(daily[key][at]) if daily else "–"
+            table.append((f"{ua} {period}", f"{en} {english}", key if at else None,
+                          [number] + blank))
+    if daily:
+        if before and repeated != again:
+            notes.append(f"{short}: повторних на карті {again}, а за Daily_report {repeated}. "
+                         f"На карті: {listed(redone)}")
+        if restored and len(restored) < again:
+            notes.append(f"{short}: котрі з {again} повторних відновлено, файли не кажуть; на карті "
+                         f"відновленими показано {len(restored)} з найменшим зміщенням, до "
+                         f"{max(redone[n] for n in restored):.1f} м".replace(".", ","))
+        by_columns = daily["restored"][1] + daily["moved"][1]
+        if repeated != by_columns:
+            notes.append(f"{short}: у файлі за день повторних {repeated}, а в графах "
+                         f"Daily_report відновлено й перекоординовано {by_columns}")
+    else:
+        notes.append(f"{short}: немає рядка Daily_report за цю дату, тому відновлені й "
+                     f"перекоординовані в легенді без чисел; повторних у файлі за день {again}")
+
+    if done := len(gone.keys() & everyone.keys()):
+        notes.append(f"{short}: розбиті топографами, але випавші: {done}, у числа не входять")
+    if planned:
+        still, alien = len(gone.keys() & planned.keys()), len(total.keys() - planned.keys())
+        if still or alien:
+            notes.append(f"{short}: випавші, але активні в проєкті MESA: {still}; розбиті, яких "
+                         f"немає в проєкті: {alien}. Через них залишок не дорівнює різниці")
+        for old_group, new_group, text in (("E", "S", "з вибухових на вібраційні"),
+                                           ("S", "E", "з вібраційних на вибухові")):
+            changed = sum(group_of(kind, planned[n].code) == old_group
+                          and group_of(kind, p.code) == new_group
+                          for n, p in total.items() if n in planned)
+            if changed:
+                notes.append(f"{short}: топографи змінили тип {changed} пунктів {text}, "
+                             "на карті й у таблиці вони показані за проєктним типом")
+    notes.append(f"{short}: " + "; ".join(f"{ua[0].lower()}{ua[1:]} {values[0]}"
+                                          for ua, _, _, values in table))
+    return Points(layers, table, notes)
+
+
+def survey(topo_folder, earlier, project, ideal_folder, maps_folder, day, targets):
+    """Карти прогресу топозйомки за день, ПП і ПЗ окремо. Повертає рядки для звіту.
+
+    earlier: папка топозагону за попередню дату або None;
+    project: {'S': шлях, 'R': шлях} файлів SPS проєкту MESA за цей день або None;
+    targets: {'RPs': файл карти, 'SPs': файл карти}.
+    """
+    if not has_pillow():
+        raise MapError("не встановлено бібліотеку Pillow, програма пропонує її під час запуску")
+    files, _ = topo.find_files(topo_folder)
+    missing = [f"{kind}_ALL" for kind in KINDS if (kind, "all") not in files]
+    if missing:
+        raise MapError(f"немає файлу {' і '.join(missing)} топозагону")
+    before = topo.find_files(earlier)[0] if earlier else {}
+    adjoining = bool(earlier) and earlier.name == (day - dt.timedelta(days=1)).isoformat()
+    daily, gone, ready = daily_totals(files, day), dropped(files), {}
+    zones, notes = read_zones(maps_folder / "00_Zones")
+    if not project:
+        notes.append("НЕМАЄ проєкту MESA за цю дату: проєктні ПЗ і залишок на карті не показано")
+    base = project_receivers(ideal_folder.parent / PROJECT_RPS)
+    if not base:
+        notes.append(f"немає файлів живих і випавших ПП у {ideal_folder.parent / PROJECT_RPS}; "
+                     "ПП пораховано за проєктом MESA і Bias")
+    for kind, letter, suffix in (("RPs", "R", ".rps"), ("SPs", "S", ".sps")):
+        planned = mesa.read_points(project[letter], letter)[0] if project else {}
+        ideal = mesa.read_points(mesa.one_file(ideal_folder, suffix), letter)[0]
+        if kind == "SPs" and not project:
+            # ідеальні ПЗ мають інші типи, ніж проєкт, тож підставляти їх не можна
+            ideal = {}
+            notes.append("ПЗ: типи на карті за кодами топозагону, бо немає проєкту MESA за цю дату")
+        if kind == "RPs" and base:
+            planned, ideal = base[0], base[1]
+            gone[kind] = dict.fromkeys(base[1], "R")
+        elif kind == "SPs" and gone[kind]:
+            # ПЗ рахуємо за проєктом MESA: доки пункт у ньому активний, він у залишку.
+            # Bias є не щодня, і числа не повинні від цього стрибати
+            notes.append(f"ПЗ: топографи записали в Bias випавшими ({len(gone[kind])}), числа на "
+                         f"карті їх не враховують: {listed(gone[kind], 30)}")
+            gone[kind] = {}
+        ready[kind] = split_points(kind, files, before.get((kind, "all")), adjoining,
+                                   planned, ideal, gone[kind], daily.get(kind))
+        notes += ready[kind].notes
+    # обидві карти в тих самих межах
+    frame = view([p[:2] for points in ready.values() for layer in points.layers.values()
+                  for p in layer.values()]
+                 + [p for rings in zones.get("01_Contour", ()) for p in rings[0]])
+    image = background(basemap(maps_folder), *frame)
+    for kind, points in ready.items():
+        draw_map(image.copy(), frame, kind, day, points, zones, targets[kind])
+    return notes
