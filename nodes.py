@@ -10,6 +10,8 @@
   6. Нода, яка за GPS далі ніж radius від точки, вибитої топографами, - критична помилка.
   7. Заряд 0-19% - розряджена батарея, 20-34% - критичний стан батареї, навіть якщо
      Status без помилки.
+  8. Зчитування ноди на тому самому ПП не може стати старішим, ніж було вчора: якщо
+     стало, нове зчитування зникло з файлу, і це критична помилка.
 """
 import datetime as dt
 import filecmp
@@ -28,6 +30,7 @@ import xlsx
 Node = namedtuple("Node", "serial point deployed pulled row")
 NEEDED = ("Status", "Node", "Line", "Flag", "Deployment time", "Pull time")
 PLACING = "Розміщення нод, критичні"
+LOST = "Дані Quantum, критичні"
 STATUS = "Стан нод: Status з помилкою або слабка батарея"
 NAME = re.compile(r"nodestatus.*\.xlsx$", re.I)
 
@@ -78,6 +81,27 @@ def repeated(items):
     for item in items:
         (twice if item in seen else seen).add(item)
     return twice
+
+
+def lost_reads(nodes, before, day):
+    """Ноди, у яких зчитування старіше, ніж у вчорашньому файлі: [(нода, подробиця)].
+
+    Майбутні дати вчора - це збій годинника, їх зникнення не рахується; ноду, яку після
+    того зчитування перевстановили, теж не рахуємо.
+    """
+    old, result = {(n.serial, n.point): n for n in before}, []
+    for node in nodes:
+        last = old.get((node.serial, node.point))
+        if (last is None or not last.pulled or last.pulled.date() > day
+                or node.pulled and node.pulled >= last.pulled
+                or node.deployed and node.deployed > last.pulled):
+            continue
+        now = f"{node.pulled:%d.%m.%Y %H:%M}" if node.pulled else "немає"
+        charge = [str(n.row.get("Battery %", "")).strip() or "немає" for n in (last, node)]
+        result.append((node, f"{node.serial}, учора було Pull {last.pulled:%d.%m.%Y %H:%M} "
+                             f"({last.row.get('QC') or 'QC немає'}), Battery {charge[0]}; "
+                             f"тепер Pull {now}, Battery {charge[1]}"))
+    return result
 
 
 def failed(node):
@@ -328,6 +352,35 @@ def class_lines(found):
     return lines
 
 
+def day_work(nodes, before, day):
+    """Робота за добу: ({шар карти: номери ПП}, [рядки для журналу]).
+
+    before: ноди за вчора. Розстановка: на ПП з'явилась нода; збір: ноди не стало; ротація:
+    нода інша; перевірено: нода та сама, а статус зчитано або її перевстановлено цього дня.
+    Верифікація за добу це перевірені разом із ротацією.
+    """
+    now, old = {}, {}
+    for group, items in ((now, nodes), (old, before)):
+        for node in items:
+            group.setdefault(node.point, {})[node.serial] = node
+    both = now.keys() & old.keys()
+    turned = {p for p in both if now[p].keys() - old[p].keys()}
+    checked = {p: node for p in both - turned for node in now[p].values()
+               if day in {when.date() for when in (node.pulled, node.deployed) if when}}
+    lost = {node.point for node, _ in lost_reads(nodes, before, day)}
+    late = sum(1 for p in both - turned - checked.keys() - lost
+               if any(n.pulled != old[p][s].pulled for s, n in now[p].items()))
+    far = sum(1 for node in checked.values() if node.row.get("QC") == "HyperQ")
+    notes = [f"перевірено: дистанційно через HyperQ {far}, решта {len(checked) - far}"]
+    if lost:
+        notes.append(f"зчитування старіше, ніж учора: {len(lost)}, у перевірені не входять")
+    if late:
+        notes.append(f"статуси за інші дні, завантажені із запізненням, у перевірені "
+                     f"не входять: {late}")
+    return {"fresh": now.keys() - old.keys(), "picked": old.keys() - now.keys(),
+            "turned": turned, "checked": checked.keys()}, notes
+
+
 def check(folder, day, live, dropped, staked, no_staked, radius):
     """Перевіряє NodeStatus за день. Повертає (topo.Remarks, [Node]).
 
@@ -396,6 +449,13 @@ def check(folder, day, live, dropped, staked, no_staked, radius):
     before, no_before = yesterday_nodes(folder.with_name(yesterday.isoformat()), yesterday)
     rule(f"Нода на іншому ПП, ніж {yesterday:%d.%m}", None if before is None else
          moved(nodes, before, {**(dropped or {}), **(live or {})}), no_before)
+    vanished = None if before is None else lost_reads(nodes, before, day)
+    name = f"Зникло зчитування за {yesterday:%d.%m}"
+    found.classes.append((LOST, name, vanished))
+    if vanished is None:
+        found.skipped.append(f"{name}: {no_before}")
+    else:
+        found.add(name, [(n.point, detail) for n, detail in vanished], critical=True)
     found.add(f"ноди далі {radius} м від точки топографів, але GPS ще не визначився",
               [(n.point, detail) for n, detail in unsure], info=True)
     if blind:

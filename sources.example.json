@@ -22,12 +22,14 @@
   {
     "name": "Топозагін",
     "remote_dir": "/Project/Topo",
+    "mirror_dir": "/Mirror/Topo",
     "local_dir": "../02_Field_Data/01_Topo",
     "check": "topo"
   },
   {
     "name": "Quantum: стан вузлів",
     "remote_dir": "/Project/NodeStatus",
+    "mirror_dir": "/Mirror/NodeStatus",
     "local_dir": "../02_Field_Data/02_Quantum",
     "check": "nodes",
     "limits": {
@@ -38,6 +40,14 @@
   {
     "name": "Сейсмостанція",
     "remote_dir": "/Project/Station",
-    "local_dir": "../02_Field_Data/03_Station"
+    "mirror_dir": "/Mirror/Station",
+    "local_dir": "../02_Field_Data/03_Station",
+    "check": "station"
+  },
+  {
+    "name": "Буріння",
+    "remote_dir": "/Project/Drilling",
+    "local_dir": "../02_Field_Data/04_Drilling",
+    "check": "drilling"
   }
 ]

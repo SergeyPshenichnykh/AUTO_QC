@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Щоденний звіт: вносить дані топозагону у вкладку «Заповнювати» копії шаблону.
+"""Щоденний звіт: вносить дані дня у вкладку «Заповнювати» копії шаблону й ставить карти та фото.
 
-Змінюються лише значення: дата звіту на «Дейлік» і стовпці U:Z на «Заповнювати».
-Формули, оформлення, графіки й малюнки копіюються з файлу-основи без змін.
+У таблицях змінюються лише значення: дата звіту й періоди дощу на «Дейлік» і графи погоди, ф.с.,
+топозагону, обладнання й буріння на «Заповнювати». Формули й підписи лишаються як у файлі-основі.
+Карти, фото, рисунок погоди і сторінки для друку складає form.py.
 """
 import datetime as dt
 import os
@@ -11,14 +12,18 @@ import shutil
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
+from xml.sax.saxutils import escape
 
+import form
+import maps
 import mesa
 import topo
+import weather
 import xlsx
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES = ROOT / "tool"                       # ШАБЛОН_<назва>_РРРРММДД.xlsx
-OUT = ROOT / "06_Daily_Reports"                 # готові дейліки, по папці на дату
+OUT = ROOT / "07_Daily_Reports"                 # готові дейліки, по папці на дату
 PREFIX = "ШАБЛОН_"
 MAIN, INPUT = "Дейлік", "Заповнювати"
 DATE_CELL = "J4"                                # дата звіту на вкладці «Дейлік»
@@ -30,6 +35,13 @@ COLUMNS = {"U": (4, "Пікетів в день", "розбито ПП"),
            "X": (15, "Пікетів за день", "розбито ПЗ"),
            "Y": (21, "Відновлення ПЗ", "відновлено ПЗ"),
            "Z": (22, "Перекоординація ПЗ", "перекоординовано ПЗ")}
+DRILLED = {"AH": "E1", "AI": "E2"}              # пробурено ПЗ за день, разом з недобуреними
+# графа «Заповнювати» -> що це; вносяться лише в порожні клітинки дня
+WEATHER = {"D": "температура мін.", "E": "температура макс.", "F": "вітер, м/с", "G": "опади, мм"}
+RECORDED = {"H": "вібраційні", "I": "вибухові E1", "J": "вибухові E2", "K": "ф.с. разом"}
+EQUIPMENT = {"AA": "розстановка", "AB": "збір", "AC": "верифікація разом з ротацією", "AD": "ротація"}
+LATE = 23 * 60                                  # погода повна, якщо запис станції не раніший, хвилин
+GAP_DAYS = 31                                   # за скільки днів шукати порожнє обладнання
 TOTALS = {"U": ("RPs", 8), "X": ("SPs", 19)}    # накопичена кількість за проєкт у Daily_report
 
 
@@ -87,7 +99,7 @@ def numbers(text):
 
 
 def put(text, address, value):
-    """Замінює лише число в клітинці; стиль лишається, формулу не чіпає."""
+    """Замінює лише значення клітинки (число, текст або None); стиль лишається, формулу не чіпає."""
     row_number = re.search(r"\d+", address)[0]
     row = re.search(rf'<row r="{row_number}"[^>]*?(?:/>|>.*?</row>)', text, re.S)
     if not row or row[0].endswith("/>"):
@@ -105,7 +117,9 @@ def put(text, address, value):
                 start = other.start()
                 break
         end = start
-    fresh = f'{row[0][:start]}<c r="{address}"{style}><v>{value}</v></c>{row[0][end:]}'
+    body = ("/>" if value is None else f"><v>{value}</v></c>" if not isinstance(value, str) else
+            f' t="inlineStr"><is><t>{escape(value)}</t></is></c>')
+    fresh = f'{row[0][:start]}<c r="{address}"{style}{body}{row[0][end:]}'
     return text[:row.start()] + fresh + text[row.end():]
 
 
@@ -151,6 +165,8 @@ def find_base(day):
     templates = {d: p for p in sorted(TEMPLATES.glob(f"{PREFIX}*.xlsx")) if (d := name_date(p))}
     if not templates:
         raise mesa.MesaError(f"немає шаблону {PREFIX}..._РРРРММДД.xlsx у папці {TEMPLATES}")
+    if not OUT.is_dir():                        # папку перейменовано: другу поруч не створюємо
+        raise mesa.MesaError(f"немає папки готових дейліків {OUT}")
     title = re.sub(r"_\d{8}$", "", templates[max(templates)].stem)[len(PREFIX):]
     target = OUT / day.isoformat() / f"{title}_{day:%Y%m%d}.xlsx"
     if target.exists():
@@ -162,10 +178,32 @@ def find_base(day):
     return choice[max(choice)], target
 
 
-def copy_book(base, fresh, changed):
-    """Копія xlsx, у якій замінено лише частини changed {назва: текст}; решту звіряє за CRC."""
+def empty(text, address):
+    """Чи порожня клітинка; нуль, формула й текст порожніми не є."""
+    cell = re.search(rf'<c r="{address}"[^>]*?(?:/>|>(.*?)</c>)', text, re.S)
+    return not (cell and re.search(r"<(v|f|is)\b", cell[1] or ""))
+
+
+def same_book(base, changed, added, removed):
+    """Чи вже містить файл усе це."""
+    with zipfile.ZipFile(base) as old:
+        names = set(old.namelist())
+        return (not removed & names and added.keys() <= names
+                and all(old.read(n) == b for n, b in added.items())
+                and all(old.read(n) == t.encode("utf-8") for n, t in changed.items()))
+
+
+def copy_book(base, fresh, changed, added=None, removed=()):
+    """Копія xlsx: замінено частини changed {назва: текст}, додано added {назва: байти}, без removed.
+
+    Решту звіряє за CRC.
+    """
+    added = added or {}
+    skip = {*changed, *added, *removed}
     with zipfile.ZipFile(base) as old, zipfile.ZipFile(fresh, "w") as new:
         for item in old.infolist():
+            if item.filename in removed or item.filename in added:
+                continue
             info = zipfile.ZipInfo(item.filename, item.date_time)
             info.compress_type, info.external_attr = item.compress_type, item.external_attr
             if item.filename in changed:
@@ -174,16 +212,141 @@ def copy_book(base, fresh, changed):
                 info.file_size = item.file_size
                 with old.open(item) as source, new.open(info, "w") as target:
                     shutil.copyfileobj(source, target, 1 << 20)
+        for name, body in added.items():        # зображення вже стиснені
+            new.writestr(zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0)), body)
     with zipfile.ZipFile(base) as old, zipfile.ZipFile(fresh) as new:
-        before = {i.filename: i.CRC for i in old.infolist() if i.filename not in changed}
-        after = {i.filename: i.CRC for i in new.infolist() if i.filename not in changed}
+        before = {i.filename: i.CRC for i in old.infolist() if i.filename not in skip}
+        after = {i.filename: i.CRC for i in new.infolist() if i.filename not in skip}
     if before != after:
         raise mesa.MesaError("копія дейліка відрізняється від основи, файл не збережено")
 
 
-def fill(folder, day, stamp, set_aside):
+def fill_drilled(data, rows, day, drilled):
+    """Вносить буріння в порожні дні. Повертає (текст аркуша, [рядки для звіту]).
+
+    Уже внесені дні, і сьогоднішній теж, не переписуємо: їх вносили вручну. Дні після дати
+    файла буріння не чіпаємо, бо скільки тоді пробурено, невідомо.
+    """
+    cells, notes, added, differ = numbers(data), [], [], []
+
+    def split(values):
+        return ", ".join(f"{kind} {values[c]:.0f}" for c, kind in DRILLED.items())
+    for date in sorted(d for d in rows if d <= min(day, drilled.dated)):
+        holes = (drilled.days.get(date) or {}).values()
+        values = {c: sum(h.group == kind for h in holes) for c, kind in DRILLED.items()}
+        now = {c: cells.get(f"{c}{rows[date]}") for c in DRILLED}
+        if any(now.values()):
+            if any(values[c] != (now[c] or 0) for c in DRILLED):
+                differ.append((date, {c: now[c] or 0 for c in DRILLED}, values))
+            continue
+        if not any(values.values()) and (date != day or None not in now.values()):
+            continue
+        for column, value in values.items():
+            if value != now[column] and (value or date == day):
+                data = put(data, f"{column}{rows[date]}", value)
+        if date != day:
+            added.append(f"{date:%d.%m} ({split(values)})")
+    cells = numbers(data)
+    if drilled.dated < day:
+        notes.append(f"УВАГА, буріння за день не внесено: останній файл буріння за {drilled.dated:%d.%m.%Y}")
+    else:
+        notes.append("пробурено за день: " + split({c: cells.get(f"{c}{rows[day]}", 0) for c in DRILLED}))
+    if added:
+        notes.append("буріння: внесено пропущені дні: " + ", ".join(added))
+    total = sum(cells.get(f"{c}{n}", 0) for c in DRILLED for d, n in rows.items() if d <= day)
+    expected = sum(len(holes or ()) for d, holes in drilled.days.items() if d <= day)
+    notes.append(f"пробурено за проєкт: {total:.0f}, збігається з файлом буріння" if total == expected else
+                 f"УВАГА, пробурено за проєкт: у дейліку {total:.0f}, у файлі буріння {expected}")
+    if differ:
+        notes.append("буріння: раніше внесені дні відрізняються від файлу буріння, не змінено: " + "; ".join(
+            f"{d:%d.%m} ({split(now)}, у файлі {split(values)})" for d, now, values in differ))
+    return data, notes
+
+
+def fill_day(data, number, values, titles, what):
+    """Вносить {графа: значення} дня у порожні клітинки. Повертає (текст аркуша, рядок для звіту).
+
+    Непорожнє не переписуємо, бо його вносили вручну; про відмінність повідомляємо.
+    """
+    cells, differ = numbers(data), []
+    for column, value in values.items():
+        address = f"{column}{number}"
+        if empty(data, address) or not cells.get(address) and value and address in cells:
+            data = put(data, address, value)
+        elif address in cells and cells[address] != value:
+            differ.append(f"{titles[column]} {cells[address]:g}, за даними {value}")
+    note = f"{what}: " + ", ".join(f"{titles[c]} {v}" for c, v in values.items())
+    return data, note + (f". УВАГА, внесене раніше не змінено: {'; '.join(differ)}" if differ else "")
+
+
+def fill_field(data, rows, day, field, drilled):
+    """Погода, відпрацьовані ф.с. і обладнання за день. Повертає (текст аркуша, [рядки для звіту])."""
+    number, notes, sky = rows[day], [], field.get("weather")
+    if sky:
+        data, note = fill_day(data, number, {
+            "D": weather.whole(sky.low), "E": weather.whole(sky.high),
+            "F": f"{weather.whole(sky.calm)}-{weather.whole(sky.gust)}", "G": round(sky.rain, 1)}, WEATHER, "погода")
+        notes.append(note)
+        if sky.ends < LATE:
+            notes.append(f"УВАГА, дані метеостанцій лише до {sky.ends // 60:02d}:{sky.ends % 60:02d}, доба неповна")
+    shots = field.get("shots")
+    if shots is None:
+        notes.append("УВАГА, ф.с. за день не внесено: немає даних сейсмостанції")
+    else:
+        kinds = {n: h.group for holes in (drilled.days.values() if drilled else ()) for n, h in (holes or {}).items()}
+        blasts = [kinds.get(n, "E1") for n, shot in shots.items() if shot.group == "E"]
+        counts = {"H": len(shots) - len(blasts), "I": blasts.count("E1"), "J": blasts.count("E2"), "K": len(shots)}
+        if not empty(data, f"K{number}") and f"K{number}" not in numbers(data) or \
+                re.search(rf'<c r="K{number}"[^>]*>\s*<f', data):
+            counts.pop("K")                     # підсумок рахує формула
+        data, note = fill_day(data, number, counts, RECORDED, "відпрацьовано за день")
+        notes.append(note)
+        if unknown := [n for n, shot in shots.items() if shot.group == "E" and n not in kinds]:
+            notes.append(f"УВАГА, немає у файлі буріння, рахуємо як E1: {maps.listed(unknown)}")
+        if shots:
+            notes.append("УВАГА, забраковані та прийняті ф.с. внесіть вручну: програма їх не визначає")
+    work = field.get("work")
+    if work is None:
+        notes.append("УВАГА, обладнання за день не внесено: немає придатних NodeStatus за сьогодні і вчора")
+    else:
+        data, note = fill_day(data, number, {
+            "AA": len(work["fresh"]), "AB": len(work["picked"]),
+            "AC": len(work["checked"]) + len(work["turned"]), "AD": len(work["turned"])}, EQUIPMENT, "обладнання за день")
+        notes.append(note)
+    gaps = [d for d in sorted(rows) if 0 < (day - d).days <= GAP_DAYS
+            and all(empty(data, f"{c}{rows[d]}") for c in EQUIPMENT)]
+    if gaps:
+        notes.append(f"УВАГА, підсумки обладнання за проєкт неповні, не внесено дні: "
+                     + ", ".join(f"{d:%d.%m}" for d in gaps))
+    return data, notes
+
+
+def fill_rain(main, shared, sky, fresh):
+    """Періоди дощу на «Дейлік». Новий файл (fresh) починаємо з порожніх, заповнені вручну не чіпаємо."""
+    texts = form.cell_texts(main, shared)
+    column, top = form.find(texts, form.RAIN)
+    last = form.find(texts, form.SURVEYING)[1]
+    left, right = xlsx.letters(column), xlsx.letters(column + 1)
+    places = [(f"{left}{r}", f"{right}{r}") for r in range(top + 2, last)]
+    if fresh:
+        for address in (a for pair in places for a in pair if not empty(main, a)):
+            main = put(main, address, None)
+    periods = sky.periods if sky else []
+    if not periods or any(not empty(main, a) for pair in places for a in pair):
+        return main, []
+    for pair, period in zip(places, periods):
+        for address, minute in zip(pair, period):
+            main = put(main, address, minute / 1440)
+    return main, [f"періодів дощу: {len(periods)}, метеостанція {sky.wet.name}"] + (
+        [f"УВАГА, у таблицю вмістилося лише {len(places)}"] if len(periods) > len(places) else [])
+
+
+def fill(folder, day, stamp, set_aside, drilled=None, field=None):
     """Створює або оновлює дейлік за день. Повертає (файл, [рядки для звіту]).
 
+    drilled: drilling.Known або None, якщо файлу буріння немає.
+    field: {"meteo": папка станції за день, "shots": {ПЗ: Shot}, "work": робота з нодами за добу,
+    "maps": папка карт дня, "photos": папка фото дня}; чого немає, того не вносимо.
     folder: папка топозагону за цей день; set_aside(шлях, stamp) прибирає замінений файл.
     """
     files, _ = topo.find_files(folder)
@@ -193,6 +356,7 @@ def fill(folder, day, stamp, set_aside):
     if day not in crew:
         raise mesa.MesaError(f"у Daily_report топозагону немає рядка за {day:%d.%m.%Y}")
     base, target = find_base(day)
+    field = dict(field or {})
     notes = [f"основа: {base.name}"]
 
     with zipfile.ZipFile(base) as book:
@@ -201,9 +365,13 @@ def fill(folder, day, stamp, set_aside):
             raise mesa.MesaError(f"у {base.name} немає вкладок «{MAIN}» і «{INPUT}»")
         main, data, whole = (book.read(p).decode("utf-8")
                              for p in (paths[MAIN], paths[INPUT], "xl/workbook.xml"))
+        shared = book.read("xl/sharedStrings.xml").decode("utf-8")
     original = main, data
     if day not in date_rows(data):
         data = add_dates(data, day)
+    month_end = (day.replace(day=1) + dt.timedelta(days=31)).replace(day=1) - dt.timedelta(days=1)
+    if month_end not in date_rows(data):        # графік ф.с. показує весь місяць
+        data = add_dates(data, month_end)
     rows, cells = date_rows(data), numbers(data)
 
     differ, added = [], []
@@ -225,6 +393,16 @@ def fill(folder, day, stamp, set_aside):
             added.append(f"{date:%d.%m}")
         for column, value in wrong.items():
             data = put(data, f"{column}{number}", value)
+    if drilled:
+        data, about = fill_drilled(data, rows, day, drilled)
+    else:
+        about = ["УВАГА, буріння не внесено: немає придатного файлу буріння"]
+    if field.get("meteo"):
+        field["weather"], said = weather.day_weather(field["meteo"], day)
+        about += said
+    data, said = fill_field(data, rows, day, field, drilled)
+    main, wet = fill_rain(main, shared, field.get("weather"), base != target)
+    about += said + wet
     if numbers(main).get(DATE_CELL) != serial(day):
         main = put(main, DATE_CELL, serial(day))
 
@@ -253,22 +431,38 @@ def fill(folder, day, stamp, set_aside):
         notes.append("раніше внесені дні відрізняються від топозагону, не змінено: "
                      + "; ".join(differ))
 
-    if base == target and (main, data) == original:
-        notes.append(f"дейлік уже актуальний: {target}")
-        return target, notes
+    notes += about
+    changed, added, removed = {paths[MAIN]: main, paths[INPUT]: data}, {}, set()
+    if field.get("maps") and maps.has_pillow():
+        with zipfile.ZipFile(base) as book:
+            try:
+                parts, added, removed, said = form.dress(
+                    book, paths, (MAIN, INPUT), (main, whole), (data, rows, numbers(data)), day,
+                    (field["maps"], field["photos"]), field.get("weather"), base == target)
+                changed.update(parts)
+                whole = changed.pop("xl/workbook.xml")
+            except (mesa.MesaError, KeyError, StopIteration, TypeError) as exc:
+                said = [f"УВАГА, карти й фото не вставлено, дані внесено: {exc}"]
+        notes += said
+    else:
+        notes.append("УВАГА, карти й фото не вставлено: немає Pillow")
     # формули перерахує Excel під час відкриття
     whole = re.sub(r'\s+fullCalcOnLoad="[^"]*"', "", whole)
     whole = re.sub(r"<calcPr\b", '<calcPr fullCalcOnLoad="1"', whole, count=1)
+    if base == target and (added or (main, data) == original) and same_book(base, changed, added, removed):
+        notes.append(f"дейлік уже актуальний: {target}")
+        return target, notes
     target.parent.mkdir(parents=True, exist_ok=True)
     fresh = target.with_name(f"{target.stem}.part_{stamp}")
     try:
-        copy_book(base, fresh, {paths[MAIN]: main, paths[INPUT]: data, "xl/workbook.xml": whole})
+        copy_book(base, fresh, {**changed, "xl/workbook.xml": whole}, added, removed)
         if target.exists():
             set_aside(target, stamp)
         os.replace(fresh, target)
     finally:
         fresh.unlink(missing_ok=True)
     notes.append(f"Файл: {target}")
-    notes.append("Решту (погода, коментар, тривоги, обладнання, буріння, карти, фото) "
-                 "програма ще не оновлює: там дані з файлу-основи")
+    notes.append("Вручну: коментар, тривоги, витрати часу, забраковані й прийняті ф.с., "
+                 "втрачене і знайдене обладнання" + ("" if base == target else
+                 ". Коментар і тривоги зараз з файлу-основи, оновіть їх"))
     return target, notes

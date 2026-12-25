@@ -4,7 +4,10 @@
 
 Сервер використовується ЛИШЕ ДЛЯ ЧИТАННЯ: програма фізично не може надіслати
 команду, якої немає в READ_ONLY_COMMANDS (запис, видалення, перейменування,
-створення папок туди не входять).
+створення папок туди не входять). Усі зміни робляться лише на ПК.
+
+Дані шукаються у двох папках сервера: remote_dir і mirror_dir із sources.json;
+якщо файл є в обох, на ПК іде новіший.
 
 Потрібен Python 3.9+; додаткові бібліотеки не потрібні.
 """
@@ -16,6 +19,7 @@ import ftplib
 import getpass
 import html
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -32,9 +36,16 @@ from xml.etree import ElementTree
 
 import alternates
 import daily
+import drilling
+import filters
 import maps
 import mesa
 import nodes
+import pairs
+import receivers
+import remarks
+import permits
+import station
 import topo
 import xlsx
 
@@ -43,7 +54,10 @@ CONFIG_FILE = BASE / "config.json"       # підключення
 SOURCES_FILE = BASE / "sources.json"     # які папки сервера куди копіювати
 REPORTS = BASE / "Logs"                    # звіти про роботу програми, по папці на дату
 MAPS = BASE.parent / "04_Maps"            # підкладка і карти, по папці на дату
+PHOTOS = BASE.parent / "06_Photo_for_Daily_Report"  # 2-4 фото для дейліка, папка РРРРММДД
+TOOL = BASE.parent / "tool"               # файл метеостанцій
 TRASH = BASE / "Temp_Deleted"            # замінені файли, по папці на день перенесення
+LATEST_NAME = "_ЯКА_КОПІЯ_ОСТАННЯ.txt"   # у папці дня поруч з копіями проєкту MESA
 KEEP_DAYS = 10                           # стільки днів вони там зберігаються
 KEEP_XPS = 5                             # стільки останніх днів з файлами X лишаються завжди
 ASK_ABOVE = 20 * 1024 ** 3               # більший обсяг копіюється лише після згоди
@@ -63,12 +77,16 @@ READ_ONLY_COMMANDS = {
     "CWD", "PWD", "MLSD", "LIST", "RETR", "NOOP", "QUIT",
 }
 MAX_DEPTH = 20
-RETRIES = 3
+RETRY_PAUSES = (2, 5, 15, 30)            # секунди перед повторними спробами після обриву зв'язку
 NETWORK_ERRORS = (OSError, EOFError, ftplib.Error)
 
 
 class UserError(Exception):
     """Помилка з готовим поясненням для користувача."""
+
+
+class ConnectError(UserError):
+    """Немає зв'язку із сервером: спробу варто повторити."""
 
 
 # ---------------------------------------------------------------- пароль
@@ -209,6 +227,8 @@ class Server:
         self.use_mlsd = True
         self.keep_lists = False          # запуск за кількома датами: не перечитувати папки щоразу
         self.lists = {}
+        self.down = False                # зв'язку немає: доки не відновиться, лише по одній спробі
+        self.cut = False                 # останню папку прочитано не повністю через обрив зв'язку
 
     def _open(self, implicit, verify):
         pin = "" if verify else self.cfg["cert_sha256"]
@@ -264,8 +284,8 @@ class Server:
             except NETWORK_ERRORS as exc:
                 errors.append(f"{'implicit' if implicit else 'explicit'}: {exc}")
         else:
-            raise UserError("Не вдалося встановити захищене з'єднання:\n  "
-                            + "\n  ".join(errors))
+            raise ConnectError("Не вдалося встановити захищене з'єднання:\n  "
+                               + "\n  ".join(errors))
         self.cfg["tls_mode"] = "implicit" if ftp.implicit else "explicit"
         typed = False
         if self.password is None and not ask_again:
@@ -314,19 +334,25 @@ class Server:
 
     def retry(self, action):
         """Повторює дію з новим підключенням, якщо зв'язок обірвався."""
-        for attempt in range(1, RETRIES + 1):
+        pauses = () if self.down else RETRY_PAUSES
+        for number, pause in enumerate((*pauses, None), 2):
             try:
                 if self.ftp is None:
                     self.connect()
-                return action()
+                done = action()
+                self.down = False
+                return done
             except ftplib.error_perm:
                 raise                      # відмова сервера, повтор не допоможе
-            except NETWORK_ERRORS:
+            except (ConnectError, *NETWORK_ERRORS):
                 if self.ftp:
                     self.ftp.close()
                     self.ftp = None
-                if attempt == RETRIES:
+                if pause is None:
+                    self.down = True
                     raise
+            print(f"\n  зв'язок обірвався, спроба {number} з {len(pauses) + 1} через {pause} с")
+            time.sleep(pause)
 
     def list_dir(self, path):
         def run():
@@ -349,21 +375,28 @@ class Server:
         made, files, problems = self.lists.get(root, (None, [], []))
         if not self.keep_lists or made is None or time.monotonic() - made > LIST_MINUTES * 60:
             files, problems = self.read_tree(root)
-            self.lists[root] = time.monotonic(), files, problems
+            if self.cut:                 # неповний список не запам'ятовуємо
+                self.lists.pop(root, None)
+            else:
+                self.lists[root] = time.monotonic(), files, problems
         return [dict(f) for f in files], list(problems)
 
     def read_tree(self, root):
-        files, problems = [], []
+        files, problems, self.cut = [], [], False
         stack = [(root, 0)]
         folders = 0
         while stack:
             path, depth = stack.pop()
             try:
                 entries = self.list_dir(path)
-            except NETWORK_ERRORS as exc:
+            except (UserError, *NETWORK_ERRORS) as exc:
                 if path == root:
                     raise UserError(f"Не вдалося відкрити {show(root)}: {show(str(exc))}")
-                problems.append((path, str(exc)))
+                problems.append((path, " ".join(str(exc).split())))
+                self.cut |= not isinstance(exc, ftplib.error_perm)
+                if isinstance(exc, UserError):       # підключення немає, решту папок не прочитати
+                    problems += [(rest, "немає зв'язку із сервером") for rest, _ in stack]
+                    break
                 continue
             folders += 1
             for kind, name, size, modified in entries:
@@ -388,7 +421,7 @@ class Server:
 
         def run():
             with open(part, "wb") as out:
-                self.ftp.read("RETR " + item["path"], out.write)
+                self.ftp.read("RETR " + item.get("from", item["path"]), out.write)
             got = part.stat().st_size
             if item["size"] is not None and got != item["size"]:
                 raise EOFError(f"отримано {got} байт замість {item['size']}")
@@ -965,8 +998,74 @@ def earlier_topo(root, day):
     return None
 
 
-def topo_copy(project, staked, day, stamp):
-    """Копія проєкту MESA, у якій топодані внесено через альтернативні координати."""
+def copy_place(folder, stamp):
+    """Вільне місце для нової копії: folder, а якщо її не можна чіпати, то folder_2, folder_3...
+
+    Копію, яку зберігали в MESA або яка зараз відкрита, програма не переносить і не замінює.
+    """
+    for number in itertools.count(1):
+        place = folder if number == 1 else folder.with_name(f"{folder.name}_{number}")
+        if not place.exists():
+            return place
+        if free_copy(place, stamp):
+            return place
+
+
+def free_copy(place, stamp):
+    """Переносить застарілу копію в TRASH; False, якщо її зберігали в MESA або вона відкрита."""
+    if alternates.saved_later(place):
+        say(f"  копію {place.name} зберігали в MESA, її не змінено")
+        return False
+    probe = place.with_name(f"{place.name}.part_{stamp}_old")
+    try:                                      # відкриту папку Windows не дає перейменувати
+        os.replace(place, probe)
+    except PermissionError:
+        say(f"  копія {place.name} зараз відкрита в іншій програмі, її не змінено")
+        return False
+    os.replace(probe, place)
+    set_aside(place, stamp)
+    return True
+
+
+def show_latest(latest, stem, stamp):
+    """Прибирає застарілі копії і лишає в папці дня файл LATEST_NAME з назвами останніх.
+
+    latest: [(папка, для кого вона)].
+    """
+    home, others = latest[0][0].parent, []
+    for old in sorted(p for p in home.iterdir() if p.is_dir() and p.name.startswith(stem)):
+        if old in [folder for folder, _ in latest] or ".part_" in old.name:
+            continue
+        if not (old / alternates.MANIFEST).exists() or not free_copy(old, stamp):
+            others.append(old.name)           # без опису - папку поклала людина
+    text = ["ОСТАННІ КОПІЇ ПРОЄКТУ MESA", ""]
+    for folder, purpose in latest:
+        text += [f"{purpose}:", f"  {folder.name}", ""]
+        say(f"  ОСТАННЯ КОПІЯ, {purpose}: {folder}")
+    if others:
+        text += ["Старіші папки, програма їх не змінює:", *(f"  {name}" for name in others), ""]
+        say(f"  старіші папки, їх не змінено: {', '.join(others)}")
+    (home / LATEST_NAME).write_text("\n".join(text), encoding="utf-8-sig")
+
+
+def filter_guide(copy, home, day, project):
+    """Інструкція по фільтрах MESA зі статистикою готової копії, поруч із копіями за цей день."""
+    target = home / f"ФІЛЬТРИ_MESA_{day:%d%m%Y}.html"
+    try:
+        target.write_text(filters.page(copy, day), encoding="utf-8")
+        say(f"  Інструкція по фільтрах: {target}")
+    except (OSError, ValueError, LookupError, mesa.MesaError) as exc:
+        say(f"  ПОМИЛКА, інструкцію по фільтрах не створено: {exc}")
+        project["critical"].append((1, f"інструкцію по фільтрах MESA не створено: {exc}"))
+
+
+def topo_copy(project, staked, root, day, stamp, quantum=None):
+    """Копія проєкту MESA з топоданими за всі дні до day в альтернативних координатах.
+
+    root: папка топозагону на ПК; поточними в копії стають координати staked за day.
+    У копії також вимкнено випавші ПП, Dead_R містить лише їх, а стан нод є в атрибутах.
+    quantum: джерело NodeStatus. Якщо проєкт новіший за MESA у QC, друга копія робиться для неї.
+    """
     source, original = project["source"], project["project"]
     if not source["topo_copy"]:
         return
@@ -975,27 +1074,61 @@ def topo_copy(project, staked, day, stamp):
         say("  ПОМИЛКА, не створено: " + ("немає придатних файлів RPs_ALL і SPs_ALL топозагону" if original
                                  else no_project(project)))
         return
-    folder = source["topo_copy"] / day.isoformat() / f"{original.stem}_TOPO"
-    fresh = folder.with_name(f"{folder.name}.part_{stamp}")
+    stem, saved = f"{original.stem}_TOPO", alternates.version(original)
+    home, dropped = source["topo_copy"] / day.isoformat(), project["control"].get("випавші", ({},))[0]
+    plan = [(f"{stem}_for_{(saved or 'MESA').replace('.', '_')}",
+             f"для MESA {saved or 'тієї версії, що й проєкт'}")]
+    if not alternates.opens_in_older(original):
+        plan.append((f"{stem}_for_{alternates.OLDER.replace('.', '_')}", f"для MESA {alternates.OLDER}"))
+    fresh = [home / f"{name}.part_{stamp}" for name, _ in plan]
     say("\nКОПІЯ ПРОЄКТУ MESA З ТОПОДАНИМИ")
     try:
-        mark = alternates.fingerprint(original, staked)
-        if alternates.is_current(folder, mark):
-            say(f"  проєкт і топодані не змінилися, копія вже є: {folder}")
+        history, gaps = topo.history(root, day)
+        for kind, points in staked.items():
+            history.setdefault(kind, {})[day] = points
+        reasons = topo.day_reasons(root / day.isoformat())
+        points = history.get("RPs", {})
+        sheets = receivers.node_files(quantum and quantum["out"], min(points, default=day), day)
+        mark = alternates.fingerprint(original, history, reasons, receivers.inputs(dropped, sheets))
+        near = sorted(home.iterdir()) if home.is_dir() else []
+        latest = [(next((p for p in near if p.name.startswith(name) and ".part_" not in p.name
+                         and alternates.is_current(p, mark)), None), purpose) for name, purpose in plan]
+        if all(folder for folder, _ in latest):
+            say("  проєкт, топодані і ноди не змінилися, копії вже є")
+            show_latest(latest, stem, stamp)
+            filter_guide(latest[0][0] / original.name, home, day, project)
             return
-        folder.parent.mkdir(parents=True, exist_ok=True)
-        notes = alternates.create(original, staked, fresh, f"{day:%d%m%Y}", mark)
-        if folder.exists():
-            set_aside(folder, stamp)
-        os.replace(fresh, folder)
-        for note in notes:
+        home.mkdir(parents=True, exist_ok=True)
+        notes = alternates.create(original, history, reasons, fresh[0], day)
+        copy = fresh[0] / original.name
+        more, failed = receivers.apply(copy, dropped, sheets, points,
+                                       quantum["limits"]["node_radius"] if quantum else 0, day)
+        if len(plan) == 1:
+            more.append(f"проєкт збережено в MESA {saved}, він відкриється і в {alternates.OLDER}")
+        else:
+            try:
+                alternates.make_older(copy, fresh[1])
+            except mesa.MesaError as exc:
+                failed.append(f"копію для MESA {alternates.OLDER} не створено: {exc}")
+                more.append(f"НЕ ЗРОБЛЕНО: {failed[-1]}")
+                del plan[1]
+        latest = []
+        for (name, purpose), folder in zip(plan, fresh):
+            alternates.sign(folder, mark)
+            place = copy_place(home / name, stamp)
+            os.replace(folder, place)
+            latest.append((place, purpose))
+        for note in notes + more + gaps:
             say(f"  {note}")
-        say(f"  Папка: {folder}")
-    except (OSError, ValueError, OverflowError, mesa.MesaError) as exc:
+        project["critical"] += [(1, f"копія проєкту MESA з топоданими: {text}") for text in failed]
+        show_latest(latest, stem, stamp)
+        filter_guide(latest[0][0] / original.name, home, day, project)
+    except (OSError, ValueError, OverflowError, LookupError, mesa.MesaError) as exc:
         say(f"  ПОМИЛКА, копію не створено: {exc}")
         project["critical"].append((1, f"копію проєкту MESA з топоданими не створено: {exc}"))
     finally:
-        shutil.rmtree(fresh, ignore_errors=True)      # лише власна недороблена папка
+        for folder in fresh:
+            shutil.rmtree(folder, ignore_errors=True)     # лише власна недороблена папка
 
 
 def own_block(name):
@@ -1091,7 +1224,7 @@ def check_topo(results, day, stamp):
     far = set()
     if crew and crew["broken"] and not topo.find_files(crew["source"]["out"] / day.isoformat())[0]:
         say(f"\nПЕРЕВІРКА ТОПОЗАГОНУ\n  не виконано: {crew['broken'][0]}")
-    elif crew and crew["chosen"]:
+    elif crew and (crew["chosen"] or crew["local"]):
         say("\nПЕРЕВІРКА ТОПОЗАГОНУ")
         try:
             points = project["paths"] and {
@@ -1167,13 +1300,14 @@ def check_topo(results, day, stamp):
                 block["skipped"].append("немає файлів з пунктами топозагону")
         at = results.index(crew) + 1
         results[at:at] = [block for block, _, _ in blocks]
-    topo_copy(project, staked, day, stamp)
+    quantum = next((r["source"] for r in results if r["source"]["check"] == "nodes"), None)
+    topo_copy(project, staked, crew and crew["source"]["out"], day, stamp, quantum)
 
 
 def check_nodes(results, day, stamp):
     """Перевіряє, де стоять ноди за файлом NodeStatus: випавші, проєктні й вибиті ПП."""
     crew = next((r for r in results if r["source"]["check"] == "nodes"), None)
-    if not crew or not crew["chosen"]:
+    if not crew or not (crew["chosen"] or crew["local"]):
         return
     say("\nПЕРЕВІРКА QUANTUM")
     limits = crew["source"]["limits"]
@@ -1201,13 +1335,22 @@ def check_nodes(results, day, stamp):
     if found.skipped:
         say(f"  не перевірено: {'; '.join(found.skipped)}")
     spread = placed and live and node_spread(crew, results, placed, live, day)
+    crew["ready"] = spread.shots if spread else None     # для карти відпрацювання
+    crew["laid"] = {n.point for n in placed} if placed else None     # для карти потрав
+    if spread and not spread.shots:
+        exc = "жодного ПЗ ще не можна відпрацювати: ноди не покривають розстановку"
+        say(f"  активну розстановку не визначено: {exc}")
+        crew["skipped"].append(f"активна розстановка і відсотки: {exc}")
+        spread = None
     placing = {n.point for group, _, items in found.classes if group == nodes.PLACING
                for n, _ in items or ()}
     if placed:
         crew["classes"] = ((nodes.spread_lines(spread, placed, placing, limits["active_cover"])
                             if spread else []) + nodes.class_lines(found))
         crew["errors"] = nodes.error_book(found, staked, spread)
-    node_map(crew, placed, live, dropped, staked, placing, spread and spread.points, day, stamp)
+    active = spread and spread.points
+    node_map(crew, placed, live, dropped, staked, placing, active, day, stamp)
+    layout_map(crew, placed, live, dropped, staked, active, day, stamp)
 
 
 def node_spread(crew, results, placed, live, day):
@@ -1216,11 +1359,8 @@ def node_spread(crew, results, placed, live, day):
     try:
         if not project or not project["project"]:
             raise mesa.MesaError(f"немає проєкту MESA за {day:%d.%m.%Y}")
-        spread = nodes.active_spread(project["project"], project["whole"], live,
-                                     {n.point for n in placed}, crew["source"]["limits"]["active_cover"])
-        if not spread.shots:
-            raise mesa.MesaError("жодного ПЗ ще не можна відпрацювати: ноди не покривають розстановку")
-        return spread
+        return nodes.active_spread(project["project"], project["whole"], live,
+                                   {n.point for n in placed}, crew["source"]["limits"]["active_cover"])
     except (OSError, ValueError, mesa.MesaError) as exc:
         say(f"  активну розстановку не визначено: {exc}")
         crew["skipped"].append(f"активна розстановка і відсотки: {exc}")
@@ -1229,36 +1369,266 @@ def node_spread(crew, results, placed, live, day):
 
 def node_map(crew, placed, live, dropped, staked, placing, active, day, stamp):
     """Карта стану нод: 04_Maps\\<дата>\\Node_Status_<дата>.jpg."""
-    say("\nКАРТА СТАНУ НОД")
+    def draw(target):
+        return maps.node_map([(n.point, nodes.fail_class(n)) for n in placed], live, dropped,
+                             staked, placing, active, MAPS, day, target)
+    save_node_map(crew, "стану нод", "Node_Status", draw, placed, live, dropped, day, stamp)
+
+
+def layout_map(crew, placed, live, dropped, staked, active, day, stamp):
+    """Карта розстановки обладнання: 04_Maps\\<дата>\\Layout_Progress_<дата>.jpg."""
+    def draw(target):
+        yesterday = day - dt.timedelta(days=1)
+        before, reason = nodes.yesterday_nodes(crew["source"]["out"] / yesterday.isoformat(),
+                                               yesterday)
+        if before is None:
+            work, notes = None, []
+            crew["critical"].append((1, f"карта розстановки обладнання без роботи за добу: {reason}"))
+        else:
+            work, notes = nodes.day_work(placed, before, day)
+            crew["work"] = work              # для дейліка
+        stations, reason = maps.read_stations(TOOL)
+        if not stations:
+            crew["critical"].append((1, f"карта розстановки обладнання без метеостанцій: {reason}"))
+        return maps.layout_map({n.point for n in placed}, work, live, dropped, staked, active,
+                               stations, MAPS, day, target) + notes
+    save_node_map(crew, "розстановки обладнання", "Layout_Progress", draw, placed, live, dropped,
+                  day, stamp)
+
+
+def save_node_map(crew, what, name, draw, placed, live, dropped, day, stamp):
+    """Карта нод; без придатного NodeStatus її не будуємо."""
     if not placed:                           # про сам файл критична помилка вже є
-        say(f"  ПОМИЛКА, не побудовано: немає придатного NodeStatus за {day:%d.%m.%Y}")
+        say(f"\nКАРТА {what.upper()}\n  ПОМИЛКА, не побудовано: немає придатного NodeStatus "
+            f"за {day:%d.%m.%Y}")
         return
-    target = MAPS / day.isoformat() / f"Node_Status_{day.isoformat()}.jpg"
+    save_map(crew, what, name, draw, live, dropped, day, stamp)
+
+
+def save_map(crew, what, name, draw, live, dropped, day, stamp):
+    """Малює карту draw(файл) і ставить її на місце попередньої."""
+    say(f"\nКАРТА {what.upper()}")
+    target = MAPS / day.isoformat() / f"{name}_{day.isoformat()}.jpg"
     fresh = target.with_name(f"{target.name}.part_{stamp}")
     try:
         if live is None or dropped is None:
             raise maps.MapError("немає списків живих і випавших ПП від QC")
-        for note in maps.node_map([(n.point, nodes.fail_class(n)) for n in placed], live,
-                                  dropped, staked, placing, active, MAPS, day, fresh):
+        for note in draw(fresh):
             say(f"  {note}")
         replace_file(fresh, target, stamp)
         say(f"  Карта: {target}")
+        crew.setdefault("maps", {})[name] = target       # для файлів зауважень
     except (OSError, ValueError, KeyError, maps.MapError, mesa.MesaError) as exc:
         say(f"  ПОМИЛКА, карту не побудовано: {exc}")
-        crew["critical"].append((1, f"карту стану нод не побудовано: {exc}"))
+        crew["critical"].append((1, f"карту {what} не побудовано: {exc}"))
     finally:
         fresh.unlink(missing_ok=True)        # лише власний недороблений файл
 
 
+def check_station(results, day, stamp):
+    """Відпрацьовані ПЗ за рапортами Observer і карта 04_Maps\\<дата>\\Recording_Progress_<дата>.jpg.
+
+    Готовий до відпрацювання ПЗ: активний у проєкті MESA за цю дату, ще не відпрацьований, і
+    ноди стоять щонайменше на active_cover % проєктних ПП його розстановки.
+    """
+    crew = next((r for r in results if r["source"]["check"] == "station"), None)
+    if not crew:
+        return
+    project = next((r for r in results if r["source"]["sps"]), None)
+    quantum = next((r for r in results if r["source"]["check"] == "nodes"), {})
+    control = project["control"] if project else {}
+    live, dropped = (control[k][0] if k in control else None for k in ("живі", "випавші"))
+    say("\nПЕРЕВІРКА СЕЙСМОСТАНЦІЇ")
+    try:
+        record = station.history(crew["source"]["out"], day)
+    except (OSError, ValueError) as exc:
+        say(f"  ПОМИЛКА: {exc}")
+        not_checked(crew, f"рапорти Observer не прочитано ({exc})", 1)
+        return
+    today = record.shots.get(day)
+    before = {n: shot for date, shots in record.shots.items() if date != day
+              for n, shot in shots.items()}
+    crew["shots"] = {*before, *(today or ())}            # для карти потрав
+    planned = ({p.number: p for p in project["whole"]["S"] if p.active}
+               if project and project["whole"] else None)
+    crew["critical"] += [(1, text) for text in record.errors]
+    crew["info"] += record.notes
+    crew["today"] = today                    # для дейліка
+    crew["done"] = today is not None
+    if today is not None and not today and not record.errors:
+        crew["info"].append("рапорту Observer за цей день немає або в ньому немає робочих записів, "
+                            "тому відпрацьовано за добу 0")
+    if gaps := [d for d in record.absent if d != day]:
+        crew["critical"].append((0, "немає даних станції за " + ", ".join(f"{d:%d.%m}" for d in gaps)
+                                 + ": «відпрацьовано за проєкт» може бути неповним"))
+    if planned and (alien := {**before, **(today or {})}.keys() - planned.keys()):
+        crew["remarks"].append(f"відпрацьовані ПЗ, не активні в проєкті MESA: {maps.listed(alien, 30)}")
+    ready = quantum.get("ready")
+    if not planned:
+        crew["skipped"].append(f"проєктні ПЗ і готові до відпрацювання: немає проєкту MESA за {day:%d.%m.%Y}")
+    elif ready is None:
+        crew["skipped"].append("готові до відпрацювання ПЗ: немає активної розстановки за цей день")
+
+    def draw(target):
+        return maps.recording_map(before, today, planned, ready, live, dropped, MAPS, day, target)
+    save_map(crew, "прогресу відпрацювання", "Recording_Progress", draw, live, dropped, day, stamp)
+
+
+def drilling_file(folder, day):
+    """(файл буріння в папці дня, його дата) або (None, None): за цей день, інакше найближчий."""
+    paths = [p for p in folder.rglob("*") if p.is_file() and drilling.is_report(p.name)]
+    items = [{"path": "/" + p.relative_to(folder).as_posix().encode("utf-8").decode("latin-1"), "file": p,
+              "modified": dt.datetime.fromtimestamp(p.stat().st_mtime, dt.timezone.utc)} for p in paths]
+    days = named_days(items, "")
+    if not days:                             # дати в назві немає: відібрано за часом зміни
+        return (max(paths, key=lambda p: p.stat().st_mtime), day) if paths else (None, None)
+    near = min(days, key=lambda d: (d < day, abs(d - day)))
+    return max((item["file"] for item in days[near]), key=lambda p: p.stat().st_mtime), near
+
+
+def check_drilled_places(crew, results, days, dated, day):
+    """Координати у файлі буріння проти топозагону; допуск той самий, що для ПЗ уздовж лінії."""
+    survey = next((r for r in results if r["source"]["check"] == "topo"), None)
+    project = next((r for r in results if r["source"]["sps"]), None)
+    staked = drilling.positions(survey["source"]["out"], max(day, dated)) if survey else {}
+    if not staked:
+        crew["skipped"].append("координати пробурених ПЗ: немає файлів SPs топозагону")
+        return
+    limit = (project["source"] if project else {"limits": LIMITS})["limits"]["source_box"][0]
+    stale, moved, absent, slight = drilling.check(days, day, staked, limit)
+    crew["places"] = stale, moved, absent, limit
+    for title, items in ((f"у файлі буріння інші координати, ніж у топозагону, понад {limit} м", stale),
+                         (f"перекоординовані топозагоном після буріння понад {limit} м", moved)):
+        if items:
+            crew["remarks"].append(f"{title}: {len(items)}. " + ", ".join(
+                f"{mesa.label(s.number)} на {s.away:.0f} м" for s in items[:10]))
+            crew["table"] += [(title, mesa.label(s.number), f"{s.away:.1f} м; пробурено {s.day:%d.%m.%Y}; "
+                               f"нові координати топозагону за {s.new:%d.%m.%Y}") for s in items]
+    if absent:
+        title = "пробурені ПЗ, яких немає у файлах топозагону"
+        crew["remarks"].append(f"{title}: {len(absent)}. {', '.join(map(mesa.label, absent[:10]))}")
+        crew["table"] += [(title, mesa.label(n), "") for n in absent]
+    if slight:
+        crew["info"].append(f"координати пробурених ПЗ відрізняються від топозагону на {topo.NOTICE}-{limit} м: "
+                            f"{slight}, у межах допуску")
+
+
+def check_drilling(results, day, stamp):
+    """Файл бурового загону і карта 04_Maps\\<дата>\\Drilling_Progress_<дата>.jpg."""
+    crew = next((r for r in results if r["source"]["check"] == "drilling"), None)
+    if not crew:
+        return
+    say("\nПЕРЕВІРКА БУРІННЯ")
+    try:
+        path, dated = drilling_file(crew["source"]["out"] / day.isoformat(), day)
+        if not path:
+            say(f"  ПОМИЛКА, карту не побудовано: немає файлу буріння за {day:%d.%m.%Y}")
+            not_checked(crew, f"карту буріння не побудовано: немає файлу буріння за {day:%d.%m.%Y}")
+            return
+        days, errors, notes = drilling.read(path)
+    except Exception as exc:                 # пошкоджений чи незнайомий файл не зупиняє решту
+        say(f"  ПОМИЛКА: файл буріння не прочитано: {type(exc).__name__}: {exc}")
+        not_checked(crew, f"файл буріння не прочитано ({type(exc).__name__}: {exc})", 1)
+        return
+    crew["critical"] += [(1, text) for text in errors]
+    crew["info"] += notes
+    if not days:
+        not_checked(crew, f"у файлі {path.name} немає жодного пробуреного ПЗ", 1)
+        return
+    crew["drilled"] = drilling.Known(path.name, dated, days, notes)     # для дейліка й файлу зауважень
+    say(f"  Файл: {path.name}, за {dated:%d.%m.%Y}, останнє буріння в ньому {max(days):%d.%m.%Y}")
+    if dated < day:                          # скільки пробурено після дати файла, невідомо
+        crew["critical"].append((0, f"немає файлу буріння за {day:%d.%m.%Y}, останній за {dated:%d.%m.%Y}: "
+                                    "пробурене за добу невідоме, за проєкт може бути неповним"))
+        days[day] = days.get(day)
+    elif day not in days:
+        crew["info"].append(f"у файлі буріння немає записів за {day:%d.%m.%Y}, пробурено за добу 0")
+    project = next((r for r in results if r["source"]["sps"]), None)
+    survey = next((r for r in results if r["source"]["check"] == "station"), {})
+    control = project["control"] if project else {}
+    live, dropped = (control[k][0] if k in control else None for k in ("живі", "випавші"))
+    planned = ({p.number: p for p in project["whole"]["S"] if p.active}
+               if project and project["whole"] else None)
+    if not planned:
+        crew["skipped"].append(f"проєктні вибухові ПЗ і залишок: немає проєкту MESA за {day:%d.%m.%Y}")
+    check_drilled_places(crew, results, days, dated, day)
+    if alien := [n for d, holes in days.items() if d <= day for n in holes or () if planned
+                 and (n not in planned or maps.group_of("SPs", planned[n].code) != "E")]:
+        title = "пробурені ПЗ, які в проєкті MESA не вибухові"
+        crew["remarks"].append(f"{title}: {len(alien)}. {', '.join(map(mesa.label, alien[:10]))}")
+        crew["table"] += [(title, mesa.label(n), f"код {planned[n].code}" if n in planned else "не активний")
+                          for n in alien]
+    if survey.get("shots") is None:
+        crew["skipped"].append("недобурені, які вже відпрацьовано: немає рапортів сейсмостанції")
+    crew["done"] = True
+
+    def draw(target):
+        return maps.drilling_map(days, planned, survey.get("shots") or (), live, dropped, MAPS, day, target)
+    save_map(crew, "прогресу буріння", "Drilling_Progress", draw, live, dropped, day, stamp)
+
+
+def permit_map(results, day, stamp):
+    """Карта потрав: 04_Maps\\<дата>\\Land_Access_<дата>.jpg, статуси з папки 04_Maps\\00_Potravy.
+
+    Без нод чи рапортів станції за цей день карту не будуємо: вона показала б, що там нічого
+    не розмотано або не відпрацьовано.
+    """
+    project = next((r for r in results if r["source"]["sps"]), None)
+    laid = next((r.get("laid") for r in results if r["source"]["check"] == "nodes"), None)
+    crew = next((r for r in results if r["source"]["check"] == "station"), {})
+    shots = crew.get("shots")
+    control = project["control"] if project else {}
+    live, dropped = (control[k][0] if k in control else None for k in ("живі", "випавші"))
+    block = own_block("Карта потрав")
+    results.append(block)
+    folder = MAPS / permits.FOLDER
+    path, reason, notes = permits.find_file(folder, day)
+    block["remarks"] += notes
+    early = reason.startswith(permits.TOO_EARLY)
+    if path:
+        lacks = [text for text, found in (("проєкту MESA", project and project["whole"]),
+                                          ("придатного NodeStatus", laid),
+                                          ("даних сейсмостанції", shots is not None)) if not found]
+        if lacks:
+            path, reason = None, f"немає {', '.join(lacks)} за {day:%d.%m.%Y}"
+    if not path:
+        say(f"\nКАРТА ПОТРАВ\n  {'Не побудовано' if early else 'ПОМИЛКА, не побудовано'}: {reason}")
+        not_checked(block, f"карту не побудовано: {reason}" if early else reason,
+                    None if early else 0 if reason.startswith("немає") else 1)
+        return
+    planned = {p.number: p for p in project["whole"]["S"] if p.active}
+
+    def draw(target):
+        statuses = permits.with_changes(permits.read_statuses(path), folder)
+        lines = permits.permit_map(statuses, planned, live, dropped, laid, shots,
+                                   permits.read_allowed(folder), MAPS, day, target)
+        block["info"] += lines
+        return lines
+    save_map(block, "потрав", "Land_Access", draw, live, dropped, day, stamp)
+    block["done"] = not block["critical"]
+    if not block["done"]:
+        block["skipped"].append("карту потрав не побудовано")
+    elif not crew["done"]:
+        block["critical"].append((0, f"немає даних станції за {day:%d.%m.%Y}: відпрацьовані ПЗ "
+                                     "на карті потрав можуть бути неповні"))
+
+
 def daily_report(results, day, stamp):
-    """Щоденний звіт: дані топозагону у вкладці «Заповнювати»."""
-    crew = next((r for r in results if r["source"]["check"] == "topo" and r["chosen"]), None)
+    """Щоденний звіт: дані дня у вкладці «Заповнювати», карти, фото і графіки."""
+    crew = next((r for r in results
+                 if r["source"]["check"] == "topo" and (r["chosen"] or r.get("local"))), None)
     if not crew:
         say(f"\nЩОДЕННИЙ ЗВІТ\n  ПОМИЛКА, не створено: немає даних топозагону за {day:%d.%m.%Y}")
         return
     say("\nЩОДЕННИЙ ЗВІТ")
     try:
-        for note in daily.fill(crew["source"]["out"] / day.isoformat(), day, stamp, set_aside)[1]:
+        holes = next((r.get("drilled") for r in results if r["source"]["check"] == "drilling"), None)
+        nodes_crew, shots_crew = (next((r for r in results if r["source"]["check"] == kind), {})
+                                  for kind in ("nodes", "station"))
+        field = {"maps": MAPS / day.isoformat(), "photos": PHOTOS / f"{day:%Y%m%d}",
+                 "work": nodes_crew.get("work"), "shots": shots_crew.get("today"),
+                 "meteo": shots_crew and shots_crew["source"]["out"] / day.isoformat()}
+        for note in daily.fill(crew["source"]["out"] / day.isoformat(), day, stamp, set_aside, holes, field)[1]:
             say(f"  {note}")
     except PermissionError as exc:
         say(f"  ПОМИЛКА, дейлік не оновлено: немає доступу до {exc.filename}. "
@@ -1270,10 +1640,39 @@ def daily_report(results, day, stamp):
         crew["critical"].append((1, f"дейлік не створено: {exc}"))
 
 
+def crew_letters(results, day, stamp):
+    """Файли зауважень для підрозділів: Logs\\<дата>\\Зауваження. Програма їх не надсилає."""
+    folder = REPORTS / day.isoformat() / remarks.FOLDER
+    control = next((r["control"] for r in results if r["source"]["sps"]), {})
+    live, dropped = (control.get(kind, ({},))[0] for kind in ("живі", "випавші"))
+    say("\nФАЙЛИ ЗАУВАЖЕНЬ ДЛЯ ПІДРОЗДІЛІВ")
+    try:
+        letters = remarks.letters(results, day)
+    except Exception as exc:                 # звіт з усіма зауваженнями має лишитися
+        say(f"  ПОМИЛКА, файли не створено: {type(exc).__name__}: {exc}")
+        return
+    for letter in letters:
+        target = folder / remarks.file_name(letter)
+        fresh = target.with_name(f"{target.name}.part_{stamp}")
+        try:
+            for note in remarks.save(letter, live, dropped, MAPS, fresh):
+                say(f"  ПОМИЛКА, {note}")
+            replace_file(fresh, target, stamp)
+            say(f"  {target.name}: {letter.verdict()[0]}")
+        except PermissionError:
+            say(f"  ПОМИЛКА, {target.name} не оновлено: закрийте його в Excel і запустіть дату ще раз")
+        except Exception as exc:
+            say(f"  ПОМИЛКА, {target.name} не створено: {type(exc).__name__}: {exc}")
+        finally:
+            fresh.unlink(missing_ok=True)    # лише власний недороблений файл
+    say(f"  Папка: {folder}")
+
+
 def survey_map(results, day, stamp):
     """Карти прогресу топозйомки (ПП і ПЗ) для щоденного звіту: 04_Maps\\<дата>."""
     project = next((r for r in results if r["source"]["sps"]), None)
-    crew = next((r for r in results if r["source"]["check"] == "topo" and r["chosen"]), None)
+    crew = next((r for r in results
+                 if r["source"]["check"] == "topo" and (r["chosen"] or r.get("local"))), None)
     if not crew or not project or not project["source"]["ideal"]:
         say("\nКАРТИ ПРОГРЕСУ ТОПОЗЙОМКИ\n  ПОМИЛКА, не побудовано: "
             + ("у sources.json не вказано папку ідеальних SPS" if crew
@@ -1293,6 +1692,7 @@ def survey_map(results, day, stamp):
         for kind, path in targets.items():
             replace_file(fresh[kind], path, stamp)
             say(f"  Карта: {path}")
+            crew.setdefault("maps", {})[path.name.rsplit("_", 1)[0]] = path      # для файлів зауважень
     except (OSError, ValueError, KeyError, maps.MapError, mesa.MesaError) as exc:
         say(f"  ПОМИЛКА, карти не побудовано: {exc}")
         crew["critical"].append((1, f"карти прогресу топозйомки не побудовано: {exc}"))
@@ -1340,6 +1740,10 @@ def collect_sps(archives, day_folder, day, stamp, result):
 
 # ---------------------------------------------------------------- дії
 
+def wire_path(text):
+    return ("/" + text.strip("/")).encode("utf-8").decode("latin-1")
+
+
 def load_sources():
     """Список джерел: назва, папка на сервері, папка на ПК."""
     try:
@@ -1347,7 +1751,7 @@ def load_sources():
         return [{
             "name": item["name"],
             "remote_dir": item["remote_dir"],
-            "root": ("/" + item["remote_dir"].strip("/")).encode("utf-8").decode("latin-1"),
+            "root": wire_path(item["remote_dir"]),
             "out": (BASE / item["local_dir"]).resolve(),   # повний шлях замінює BASE
             # є sps_dir: розпакувати архіви й зібрати з них SPS у цю папку
             "sps": (BASE / item["sps_dir"]).resolve() if item.get("sps_dir") else None,
@@ -1361,8 +1765,11 @@ def load_sources():
             # сюди кладеться копія проєкту з координатами топозагону
             "topo_copy": ((BASE / item["topo_copy_dir"]).resolve()
                           if item.get("topo_copy_dir") else None),
-            "check": item.get("check", ""),      # "topo": файли топозагону, "nodes": NodeStatus
+            "check": item.get("check", ""),      # "topo": файли топозагону, "nodes": NodeStatus, "station": Observer,
+                                                 # "drilling": файл бурового загону
             "limits": {**LIMITS, **item.get("limits", {})},
+            # друга папка сервера з тими самими даними
+            "mirror": wire_path(item["mirror_dir"]) if item.get("mirror_dir") else None,
         } for item in items]
     except FileNotFoundError:
         raise UserError(f"Немає файлу {SOURCES_FILE}")
@@ -1370,25 +1777,79 @@ def load_sources():
         raise UserError(f"Помилка у файлі sources.json: {exc!r}")
 
 
+NAMES = pairs.Names(show, MONTHS)
+NEAREST = "накопичувальний файл за"      # чому взято файл буріння з іншою датою
+
+
+def local_files(source, day):
+    """Файли джерела за дату, які вже є на ПК; розпаковане й недокачане не рахується."""
+    folder = source["out"] / day.isoformat()
+    return sorted(p for p in folder.rglob("*")
+                  if p.is_file() and p.suffix not in (".part", ".new")
+                  and not any("_unpacked" in part for part in p.relative_to(folder).parts[:-1]))
+
+
+def source_files(server, source):
+    """(файли, не прочитані шляхи) джерела; дві папки зводяться в один список."""
+    if not source["mirror"]:
+        return server.walk(source["root"])
+    roots, lists, problems, broken = (source["root"], source["mirror"]), [], [], []
+    for root in roots:
+        try:
+            files, unread = server.walk(root)
+        except (UserError, *NETWORK_ERRORS) as exc:
+            files, unread = [], [(root, str(exc))]
+            broken.append(show(str(exc)))
+        lists.append(files)
+        problems += unread
+    if len(broken) == 2:
+        raise UserError("; ".join(broken))
+    return pairs.merge(*lists, roots, NAMES), problems
+
+
+def mirror_notes(result):
+    """Розбіжності двох папок сервера за цю дату: лише для відома, сервер не змінюється."""
+    source = result["source"]
+    if not source["mirror"]:
+        return
+    files = result["chosen"]
+    differ = [f for f in files if f["differ"]]
+    parts = []
+    if not result["problems"]:               # інакше відсутність файлу нічого не означає
+        for side, root in (("first", source["root"]), ("second", source["mirror"])):
+            alone = [f for f in files if f["where"] == side]
+            if alone:
+                parts.append(f"лише в {show(root)}: {len(alone)}")
+                LOG.extend(f"  лише в одній папці: {show(f['from'])}" for f in alone)
+    if differ:
+        parts.append(f"є в обох, але з різною датою чи розміром: {len(differ)}, взято новіші")
+        LOG.extend(f"  {show(f['path'])}: {f['differ']}; взято {show(f['from'])}" for f in differ)
+    if parts:
+        result["info"].append("дві папки на сервері відрізняються, перелік у звіті: " + "; ".join(parts))
+
+
 def scan(server, source, day):
     """Перелічує папку на сервері й відбирає файли за дату."""
     root = source["root"]
-    found = {"source": source, "chosen": [], "by_time": 0,
+    found = {"source": source, "chosen": [], "local": [], "by_time": 0,
              "problems": [], "error": "", "near": [], "files": [], "remarks": [],
              "info": [], "table": [], "paths": None, "whole": None,
              "beyond": {}, "remove": [], "control": {}, "project": None, "out": [],
              "done": False, "skipped": [], "broken": [], "critical": []}
     print(f"\nПереглядаю: {source['name']}")
     try:
-        files, found["problems"] = server.walk(root)
+        files, found["problems"] = source_files(server, source)
     except (UserError, *NETWORK_ERRORS) as exc:
-        found["error"] = show(str(exc))
-        found["broken"].append(f"папку «{source['name']}» на сервері не прочитано")
-        found["critical"].append((0, f"папку на сервері не прочитано: {found['error']}"))
-        return found
+        if not local_files(source, day):
+            found["error"] = show(str(exc))
+            found["broken"].append(f"папку «{source['name']}» на сервері не прочитано")
+            found["critical"].append((0, f"папку на сервері не прочитано: {found['error']}"))
+            return found
+        files, found["problems"] = [], [(root, " ".join(str(exc).split()))]
     found["files"] = files
     try:
-        save_structure(source, files, found["problems"])
+        if files:                            # інакше лишається попередній список
+            save_structure(source, files, found["problems"])
     except OSError as exc:
         print(f"  Список файлів не збережено: {exc}")
     wanted, dated = date_matcher(day), any_date(day)
@@ -1404,7 +1865,11 @@ def scan(server, source, day):
             item["why"] = "час зміни на сервері"
             found["by_time"] += 1
         found["chosen"].append(item)
-    if not found["chosen"]:
+    if source["check"] == "drilling" and not found["chosen"]:
+        found["chosen"] = nearest_drilling(files, root, day)
+    if found["problems"] and not found["chosen"]:
+        found["local"] = local_files(source, day)
+    if not found["chosen"] and not found["local"]:
         names = [date_name(root, f["path"]) for f in files]
         for shift in (-3, -2, -1, 1, 2, 3):
             near = day + dt.timedelta(days=shift)
@@ -1412,13 +1877,26 @@ def scan(server, source, day):
                 found["near"].append(f"{near:%d.%m}")
     upload_remarks(found, day)
     if found["problems"]:
-        found["skipped"].append(f"частина папки на сервері: не прочитано шляхів {len(found['problems'])}")
-    if not found["chosen"]:
+        found["skipped"].append(f"частина папки на сервері: не прочитано шляхів {len(found['problems'])}"
+                                f" ({show(found['problems'][0][0])}{', ...' if found['problems'][1:] else ''})")
+    if not found["chosen"] and not found["local"]:
         what = ("проєкту MESA" if source["sps"] else
                 "даних топозагону" if source["check"] == "topo" else "даних")
         not_checked(found, f"немає {what} за {day:%d.%m.%Y}")
-    found["done"] = bool(found["chosen"]) and not checks_content(source)
+    found["done"] = bool(found["chosen"] or found["local"]) and not checks_content(source)
     return found
+
+
+def nearest_drilling(files, root, day):
+    """Файли буріння за найближчу дату: спершу пізнішу, потім попередню.
+
+    Файл накопичувальний, тож у пізнішому є й цей день; окремого файла за кожен день немає.
+    """
+    days = named_days([f for f in files if drilling.is_report(show(f["path"]))], root)
+    if not days:
+        return []
+    near = min(days, key=lambda d: (d < day, abs(d - day)))
+    return [{**item, "why": f"{NEAREST} {near:%d.%m.%Y}"} for item in days[near]]
 
 
 def misplaced(day):
@@ -1454,12 +1932,21 @@ def upload_remarks(result, day):
     """Зауваження до завантаження: наявність, дати в назвах, порожні файли."""
     r, notes = result, result["remarks"]
     root = r["source"]["root"]
-    if not r["chosen"]:
+    if r["local"]:
+        notes.append(f"сервер прочитано не повністю, перевірено файли з ПК за {day:%d.%m.%Y}: {len(r['local'])}. "
+                     "На сервері можуть бути новіші, запустіть цю дату ще раз")
+        if r["source"]["sps"] and not any(p.suffix.lower() in ARCHIVES for p in r["local"]):
+            r["critical"].append((0, f"немає архіву проєкту MESA за {day:%d.%m.%Y} (zip, 7z або rar)"))
+    elif not r["chosen"]:
         what = ("проєкту MESA" if r["source"]["sps"] else
                 "даних топозагону" if r["source"]["check"] == "topo" else "файлів")
         effect = ("; без нього не звірено номери, координати й тип джерела, на карті ПЗ немає "
                   "проєктних пунктів і залишку" if r["source"]["sps"] else "")
-        r["critical"].append((0, f"немає {what} за {day:%d.%m.%Y}, нічого не завантажено{effect}"
+        absent = (f"не знайдено {what} за {day:%d.%m.%Y}, але не всі папки на сервері прочитано{effect}"
+                  if r["problems"] else
+                  f"немає {what} за {day:%d.%m.%Y}{' в жодній з двох папок' if r['source']['mirror'] else ''}"
+                  f", нічого не завантажено{effect}")
+        r["critical"].append((0, absent
                               + (f"; є сусідні дати: {', '.join(r['near'])}" if r["near"] else "")))
     elif r["source"]["sps"] and not any(extension(f["path"]) in ARCHIVES for f in r["chosen"]):
         r["critical"].append((0, f"немає архіву проєкту MESA за {day:%d.%m.%Y} (zip, 7z або rar)"))
@@ -1471,7 +1958,7 @@ def upload_remarks(result, day):
         name = show(relative_to(root, item["path"]))
         if item["size"] == 0:
             r["critical"].append((0, f"{name}: порожній файл"))
-        if item["why"] != "дата в назві":
+        if item["why"] != "дата в назві" and not item["why"].startswith(NEAREST):
             notes.append(f"{name}: немає дати в назві файлу чи папки")
 
 
@@ -1538,7 +2025,7 @@ def remark_blocks(results):
                                        else "усі передбачені перевірки виконано")]
     lines += [f"  {r['source']['name']}: {state(r)}" for r in results]
     lines += ["", "ЗАУВАЖЕННЯ ПО ПІДРОЗДІЛАХ",
-              "(зміст даних перевіряється для проєкту MESA, топозагону і Quantum)"]
+              "(зміст даних перевіряється для проєкту MESA, топозагону, Quantum, сейсмостанції і буріння)"]
     for r in results:
         lines += ["", f"--- {r['source']['name']} ---"]
         lines += [f"  КРИТИЧНО: {text}" for _, text in sorted(r["critical"], key=lambda c: c[0])]
@@ -1562,7 +2049,7 @@ def remark_blocks(results):
 
 
 def save_structure(source, files, problems):
-    rows = [(show(f["path"]), "" if f["size"] is None else f["size"],
+    rows = [(show(f.get("from", f["path"])), "" if f["size"] is None else f["size"],
              f["modified"].astimezone().strftime("%Y-%m-%d %H:%M") if f["modified"] else "")
             for f in files]
     rows += [(show(p), "", "НЕ ПРОЧИТАНО: " + show(r)) for p, r in problems]
@@ -1589,12 +2076,12 @@ def taken_from(result, day):
 
 def summary(results, day):
     """Перше у звіті: що за цю дату є, а чого немає."""
-    missing = [r for r in results if not r["chosen"] and not r["error"]]
+    missing = [r for r in results if not r["chosen"] and not r["local"] and not r["error"]]
     unread = [r for r in results if r["error"] or r["problems"]]
     if not missing and not unread:
         say(f"ПІДСУМОК ЗА {day:%d.%m.%Y}: дані є в усіх папках ({len(results)} з {len(results)})")
     else:
-        have = sum(bool(r["chosen"]) for r in results)
+        have = sum(bool(r["chosen"] or r["local"]) for r in results)
         say(f"ПІДСУМОК ЗА {day:%d.%m.%Y}: ЗНАЙДЕНО НЕ ВСЕ (дані є в {have} з {len(results)} папок)")
     for r in results:
         files, name = r["chosen"], r["source"]["name"]
@@ -1605,6 +2092,8 @@ def summary(results, day):
             places = taken_from(r, day)
             say(f"            з папки: {', '.join(places[:5])}"
                 + (f" та ще {len(places) - 5}" if len(places) > 5 else ""))
+        elif r["local"]:
+            say(f"  [НА ПК]   {name}: сервер прочитано не повністю, беру файли з ПК: {len(r['local'])}")
         elif r["problems"]:
             say(f"  [?]       {name}: не знайдено, але папку прочитано не повністю")
         else:
@@ -1638,7 +2127,7 @@ def damaged(path, source):
     suffix = path.suffix.lower()
     if suffix not in (".xlsx", ".zip") or source["sps"] or not path.stat().st_size:
         return ""                            # архів MESA перевіряється під час розпакування
-    if source["check"] and suffix == ".xlsx":
+    if source["check"] in ("topo", "nodes") and suffix == ".xlsx":
         return ""                            # ці файли читає перевірка топозагону чи Quantum
     try:
         with zipfile.ZipFile(path) as file:
@@ -1667,7 +2156,11 @@ def copy_files(server, result, day, stamp, rows):
             target.parent.mkdir(parents=True, exist_ok=True)
             previous = target.exists()
             what = difference(target, item) if previous else ""
-            if previous and not what and item["size"] is not None and item["modified"]:
+            if (what and result["problems"] and item["modified"]
+                    and target.stat().st_mtime - item["modified"].timestamp() >= 3):
+                # новіший файл міг бути в тій папці сервера, яку зараз не прочитано
+                status, note = "вже є", "на ПК новіша копія, лишаю її: сервер прочитано не повністю"
+            elif previous and not what and item["size"] is not None and item["modified"]:
                 status = "вже є"
             else:
                 fresh = target.with_name(target.name + ".new") if previous else target
@@ -1711,6 +2204,22 @@ def copy_files(server, result, day, stamp, rows):
         collect_sps(archives, folder, day, stamp, result)
         say()
     return count["ПОМИЛКА"]
+
+
+def use_local(result, day, stamp):
+    """Сервер прочитано не повністю: далі перевіряються файли, які вже є на ПК."""
+    source, folder = result["source"], result["source"]["out"] / day.isoformat()
+    say(f"\nБеру з ПК: {source['name']}, файлів {len(result['local'])}. Папка: {folder}")
+    for path in result["local"]:
+        name = path.relative_to(folder).as_posix()
+        if not path.stat().st_size:
+            result["critical"].append((0, f"{name}: порожній файл"))
+        elif damage := damaged(path, source):
+            result["critical"].append((0, f"{name}: файл пошкоджений, не відкривається ({damage})"))
+    if source["sps"]:
+        collect_sps([(p, True) for p in result["local"] if p.suffix.lower() in ARCHIVES],
+                    folder, day, stamp, result)
+        say()
 
 
 def may_copy(results):
@@ -1782,6 +2291,9 @@ def process_day(server, sources, day):
         say(f"Запуск: {started:%d.%m.%Y %H:%M}. Перевірено папок: {len(results)}")
         for r in results:
             LOG.append(f"  {r['source']['name']}: {r['source']['remote_dir']}")
+            if r["source"]["mirror"]:
+                LOG.append(f"    і {show(r['source']['mirror'])}")
+            mirror_notes(r)
         say(f"\nТИМЧАСОВА ПАПКА {TRASH}")
         clean_trash()
         say(f"  замінені файли зберігаються там щонайменше {KEEP_DAYS} днів")
@@ -1812,14 +2324,24 @@ def process_day(server, sources, day):
             for r in ready:
                 not_checked(r, "файли за цю дату не скопійовано, дані на ПК можуть бути "
                                "неповні або старі", 1)
+        for r in results:
+            if r["local"]:
+                try:
+                    use_local(r, day, stamp)
+                except OSError as exc:
+                    say(f"  ПОМИЛКА, {r['source']['name']}: {exc}")
+                    not_checked(r, f"файли на ПК не прочитано ({exc})", 1)
         check_topo(results, day, stamp)
         check_nodes(results, day, stamp)
+        check_station(results, day, stamp)
+        check_drilling(results, day, stamp)
         survey_map(results, day, stamp)
+        permit_map(results, day, stamp)
         daily_report(results, day, stamp)
+        crew_letters(results, day, stamp)
         if ready:
             say(f"\nЗавершено о {dt.datetime.now():%H:%M}. "
                 + (f"Помилок: {failed}" if failed else "Усі знайдені файли на ПК"))
-        say("Дані станції за змістом ще не перевіряються.")
     except KeyboardInterrupt:
         say("\nПЕРЕРВАНО користувачем, копіювання неповне")
         raise
@@ -1834,6 +2356,8 @@ def process_day(server, sources, day):
         show_lines("\n" + "\n".join(critical_block(results) + remark_blocks(results)))
         print(f"Звіт: {report}")
         print(f"Звіт з кольорами, відкривається подвійним кліком: {report.with_suffix('.html')}")
+        if (letters := report.parent / remarks.FOLDER).is_dir():
+            print(f"Файли зауважень для підрозділів: {letters}")
         if remove_file(report).exists():
             print(f"ПП на видалення з постплота: {remove_file(report)}")
         if errors_file(report).exists():
@@ -1902,7 +2426,7 @@ def data_days(server, sources):
         name = source["name"]
         print(f"\nПереглядаю: {name}")
         try:
-            files, problems = server.walk(source["root"])
+            files, problems = source_files(server, source)
             if problems:
                 unread.append(f"{name}: не прочитано вкладених шляхів {len(problems)}")
             for day, items in named_days(files, source["root"]).items():
@@ -1988,7 +2512,8 @@ def day_line(day, results):
     critical = sum(len(r["critical"]) for r in results)
     partial = sum(bool(r["error"] or r["skipped"] or not r["done"]) for r in results)
     notes = sum(len(r["remarks"]) for r in results)
-    missing = [r["source"]["name"] for r in results if "files" in r and not r["chosen"] and not r["error"]]
+    missing = [r["source"]["name"] for r in results if "files" in r and not r["chosen"]
+               and not r["local"] and not r["error"]]
     parts = [f"КРИТИЧНИХ ПОМИЛОК {critical}"] if critical else []
     if missing:
         parts.append(f"немає даних: {', '.join(missing)}")
@@ -2105,6 +2630,8 @@ def main():
         print("Підключено, з'єднання зашифроване.\nПапки з sources.json:")
         for source in sources:
             print(f"  {source['name']}: {source['remote_dir']}")
+            if source["mirror"]:
+                print(f"    і {show(source['mirror'])}")
         worked = False                       # чи вже щось оброблено
         while True:
             if worked:                       # тут звичний Enter не має запустити все спочатку

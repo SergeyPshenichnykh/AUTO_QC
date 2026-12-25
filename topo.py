@@ -71,11 +71,16 @@ class Remarks:
         self.table.extend((text, mesa.label(n), more) for n, more in items)
 
 
+# топографи інколи пишуть дату з крапками, гублять «.txt» або псують його:
+# SPs_ALL_12.12.2026, RPS_ALL_11.12.2026.txt.2026, SPs_15122026,txt
+STAKED_NAME = re.compile(r"([RS]Ps)_(ALL_)?(?:.*\.txt|\d\d\.?\d\d\.?\d{4}(?:\W*txt\W*\d*)?)$", re.I)
+
+
 def find_files(folder):
     """{('RPs', 'day'|'all'): шлях, 'daily': шлях, 'bias': шлях}; повтори теж повертає."""
     found, twice = {}, []
     for path in sorted(p for p in folder.rglob("*") if p.is_file()):
-        if m := re.match(r"([RS]Ps)_(ALL_)?.*\.txt$", path.name, re.I):
+        if m := STAKED_NAME.match(path.name):
             key = (m[1][0].upper() + "Ps", "all" if m[2] else "day")
         elif re.match(r"daily.*\.xlsx$", path.name, re.I):
             key = "daily"
@@ -105,6 +110,55 @@ def read_staked(path):
             twice.append(number)
         points[number] = point
     return points, twice, bad
+
+
+def history(root, day):
+    """Топодані на ПК за дні до day: ({вид: {дата: точки}}, [чого немає або не прочитано]).
+
+    День без файлу лишається без даних, дані іншої дати замість нього не беруться.
+    """
+    found, notes = {}, []
+    for folder in sorted(root.glob("20??-??-??")):
+        try:
+            date = dt.date.fromisoformat(folder.name)
+        except ValueError:
+            continue
+        if date >= day:
+            break
+        files, twice = find_files(folder)
+        for kind in ("RPs", "SPs"):
+            if not (path := files.get((kind, "all"))):
+                continue
+            stated = re.search(r"(\d\d)\.?(\d\d)\.?(\d{4})", path.name)
+            if stated and "".join(stated.groups()) != f"{date:%d%m%Y}":
+                notes.append(f"{date:%d.%m.%Y}: у назві {path.name} інша дата, файл не взято")
+                continue
+            points, repeated, bad = read_staked(path)
+            if points:
+                found.setdefault(kind, {})[date] = points
+            if any(n.lower().startswith(f"{kind}_all".lower()) for n in twice):
+                notes.append(f"{date:%d.%m.%Y}: кілька файлів {kind}_ALL, взято {path.name}")
+            if bad:
+                notes.append(f"{path.name}: незрозумілих рядків {len(bad)}, їх пропущено")
+            if repeated:
+                notes.append(f"{path.name}: номери повторюються, взято останній рядок: "
+                             + ", ".join(map(mesa.label, sorted(set(repeated))[:10])))
+    for kind, days in found.items():
+        first = min(days)
+        gaps = [first + dt.timedelta(n) for n in range((day - first).days)]
+        if gaps := [f"{date:%d.%m}" for date in gaps if date not in days]:
+            notes.append(f"немає {kind}_ALL, набору за ці дні не буде: {', '.join(gaps)}")
+    return found, notes
+
+
+def day_reasons(folder):
+    """Причини зміщень з Bias за день або None, якщо його немає чи він пошкоджений."""
+    path = find_files(folder)[0].get("bias")
+    try:
+        return bias_reasons(xlsx.read(path))[0] if path else None
+    except (OSError, mesa.MesaError, zipfile.BadZipFile, KeyError, ValueError, IndexError,
+            ElementTree.ParseError):
+        return None
 
 
 def whole_number(value):
@@ -271,6 +325,10 @@ def check(folder, earlier, day, ideal_folder, project, agreed, dropped, limits):
     files, twice = find_files(folder)
     if twice:
         crew.notes.append("кілька файлів одного типу, перевірено лише перший: " + ", ".join(twice))
+    if odd := [p.name for key, p in files.items()
+               if isinstance(key, tuple) and p.suffix.lower() != ".txt"]:
+        crew.notes.append("неправильна назва файлу, має закінчуватись на .txt, файл прочитано: "
+                          + ", ".join(sorted(odd)))
     reasons, replaced, lost, row, unread = {}, {}, {}, None, {}
     for key, name in (("bias", "Bias"), ("daily", "Daily_report")):
         if key not in files:
