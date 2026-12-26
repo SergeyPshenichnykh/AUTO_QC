@@ -41,6 +41,7 @@ class Letter:
     def __init__(self, crew, day):
         self.crew, self.day = crew, day
         self.fix, self.ask, self.note, self.gaps = [], [], [], []
+        self.against = []                  # підсумок звірки денних файлів топозагону з ALL
         self.book, self.layers = {}, []    # аркуші; [(назва, English, колір, {номер: (x, y)})] для карти
         self.ready, self.numbered = [], False      # [(аркуш, що це, файл затвердженої карти)]; чи підписати на ній номери
         self.maps = []                     # аркуші з картами, які вдалося зробити
@@ -97,7 +98,7 @@ class Letter:
         text, style = self.verdict()
         result = [(f"{self.crew}: результат перевірки QC за {self.day:%d.%m.%Y}", "title", ""),
                   (text, style, "")]
-        for name, items in (("Що виправити", self.fix), ("Що уточнити", self.ask),
+        for name, items in (("Звірка денних SPS/RPS з ALL", self.against), ("Що виправити", self.fix), ("Що уточнити", self.ask),
                             ("Не перевірено", self.gaps), ("До відома", self.note)):
             if items:
                 result += [("", "text", ""), (name, "head", "")]
@@ -172,6 +173,7 @@ def nothing(letter, result, what, need):
     """
     if result["chosen"] or result["local"]:
         return False
+    letter.fix += [capital(text) + "." for text in result.get("astray", ())]
     unread = result["error"] or result["problems"]
     letter.empty = (f"НЕ ПЕРЕВІРЕНО: QC не зміг прочитати всю папку на сервері, {what} не знайдено." if unread
                     else f"МАТЕРІАЛІВ НЕМАЄ: {what} за {letter.day:%d.%m.%Y} на сервері не знайдено.")
@@ -190,6 +192,21 @@ REST = maps.WHITE                         # зауваження без влас
 
 # ---------------------------------------------------------------- топозагін
 
+def against_all(letter, block):
+    """Перший розділ файлу: денні SPs/RPs проти ALL, з аркушем розбіжностей."""
+    letter.against = [capital(t) + "." for t in block["info"]] or ["Не звірено, причина нижче."]
+    rows = block.get("against") or [()]
+    if rows[1:]:
+        place = letter.sheet("Денні файли проти ALL", rows)
+        for title, items in groups(block).items():
+            letter.fix.append(f"{capital(title)}: {len(items)}. {few(n for n, _ in items)}. {place}")
+        letter.mark("Денний файл і ALL різні", "Daily file differs from ALL", REST,
+                    {r[1] * 10000 + r[2]: r[4:6] if r[4] is not None else r[8:10] for r in rows[1:]})
+    elif block["done"]:
+        letter.against.append("Розбіжностей немає" + (" у тому, що звірено." if block["skipped"] else "."))
+    gaps_of(letter, block)
+
+
 def topo_letter(day, r, project, limits):
     letter = Letter(CREWS["topo"], day)
     crew = r["Топозагін"]
@@ -198,6 +215,8 @@ def topo_letter(day, r, project, limits):
     letter.ready = [(sheet, f"Карти прогресу розбивки {name}", crew.get("maps", {}).get(file)) for sheet, name, file in
                     (("Карта розбивки ПП", "ПП", "Topo_Progress_RP"), ("Карта розбивки ПЗ", "ПЗ", "Topo_Progress_SP"))]
     letter.shots(project)
+    if topo.DAY_BLOCK in r:
+        against_all(letter, r[topo.DAY_BLOCK])
     whole = project["whole"] or {}
     where = {**places(whole.get("R")), **places(whole.get("S"))}
     no_bias = any("Bias" in t and ("немає Bias" in t or "не прочитано" in t) for t in crew["skipped"])
@@ -281,6 +300,7 @@ def topo_letter(day, r, project, limits):
                     if (m := re.fullmatch(r"перевірено (П[ПЗ]): за день (\d+), усього (\d+)", text))]
     gaps_of(letter, crew)
     letter.gaps += [f"{t}." for t in disputed["skipped"] if t.startswith("у Bias немає аркуша")]
+    letter.gaps = list(dict.fromkeys(letter.gaps))    # спільні причини записано в обох блоках
     return letter
 
 

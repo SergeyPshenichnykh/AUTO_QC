@@ -3,7 +3,7 @@
 
 Усе нижче таблиці повітряних тривог щоразу складається наново: сім карт у сталому порядку,
 однакової ширини і без розтягування, найбільші, що вміщаються по дві на сторінку, а в кінці фото.
-Формули й підписи таблиць не змінюються; шаблон лишається яким був.
+Підписи й формули таблиць наводить tables.py; шаблон лишається яким був.
 """
 import calendar
 import io
@@ -217,10 +217,13 @@ def cache(values, code):
 
 
 def month_chart(chart, sheet, rows, cells, day):
-    """Графік ф.с. за весь місяць звіту, або None, якщо це інший графік. Графа значень та сама."""
+    """Графік прийнятих ф.с. за весь місяць звіту, або None, якщо це інший графік."""
     ranges = re.findall(rf"<c:f>'?{sheet}'?!\$([A-Z]+)\$\d+:\$\1\$\d+</c:f>", chart)
     if "<c:barChart>" not in chart or len(ranges) != 2 or ranges[0] != "C":
         return None
+    if ranges[1] == "K":                    # у шаблоні всі записані, у дейліку потрібні прийняті
+        chart = re.sub(rf"(<c:f>'?{sheet}'?!\$)K(\$\d+:\$)K(\$)", r"\1P\2P\3", chart)
+        ranges[1] = "P"
     last = calendar.monthrange(day.year, day.month)[1]
     numbers = [rows[day.replace(day=d)] for d in range(1, last + 1)]
     if numbers != list(range(numbers[0], numbers[0] + last)):

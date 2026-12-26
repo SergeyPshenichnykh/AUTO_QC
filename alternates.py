@@ -2,9 +2,10 @@
 """Копія проєкту MESA з координатами топозагону через альтернативні координати.
 
 MESA тримає іменовані набори координат у файлах .atr (ПП) і .ats (ПЗ), а поточні
-координати у .sta і .sor. Копія отримує датований набір
-топоданих за кожен день, резервний набір з координатами проєкту, і лише після цього
-поточними стають топодані за вибраний день. Для старішої MESA 17.5.2 з готової копії
+координати у .sta і .sor. Копія отримує набір із денного файлу топозагону за кожен день
+(у ньому лише точки цього дня), набір ALL за вибраний день і останній ALL перед першим денним
+файлом, резервний набір з координатами проєкту, і лише після цього поточними стають дані ALL
+за вибраний день. Для старішої MESA 17.5.2 з готової копії
 робиться друга. Формат
 визначено за проєктами від 17 до 24.12.2026; якщо він інший, копія не створюється.
 """
@@ -201,15 +202,16 @@ def move_times(path, before, after):
     return moved, apart
 
 
-def fingerprint(project, history, reasons, more=()):
+def fingerprint(project, history, daily, reasons, more=()):
     """Відбиток вхідних даних: ті самі дані не потребують нової копії. more: решта даних, bytes."""
     digest = hashlib.sha256()
     for path in sorted(project.parent.iterdir()):
         if path.is_file():
             digest.update(path.name.encode("utf-8") + b"\0" + path.read_bytes())
-    for kind, days in sorted(history.items()):
-        for date, points in sorted(days.items()):
-            digest.update(repr((kind, date, sorted(points.items()))).encode("utf-8"))
+    for part, source in (("all", history), ("day", daily)):
+        for kind, days in sorted(source.items()):
+            for date, points in sorted(days.items()):
+                digest.update(repr((part, kind, date, sorted(points.items()))).encode("utf-8"))
     digest.update(repr(reasons and sorted(reasons.items())).encode("utf-8"))
     if any(times(project.with_suffix(suffix)) for suffix in TIMES.values()):
         digest.update(b"times")               # копії, де ці записи не оновлено, треба перестворити
@@ -251,9 +253,28 @@ def add_set(data, name, rows, spare):
     return name
 
 
-def dated(kind, date):
-    name = f"{PREFIX}{kind}_ALL_{date:%d%m%Y}"
+def dated(kind, part, date):
+    name = f"{PREFIX}{kind}_{'ALL_' if part == 'all' else ''}{date:%d%m%Y}"
     return name, f"{name}_TOPO"
+
+
+def choose_sets(history, daily, day):
+    """Які набори внести: {вид: [("all" або "day", дата, точки)]}.
+
+    ALL потрібен за вибраний день і за останню дату перед першим денним файлом: точок,
+    розбитих до неї, у денних файлах немає. Поки денних файлів не було, лишаються всі ALL.
+    """
+    chosen = {}
+    for kind in sorted(history.keys() | daily.keys()):
+        whole, days = history.get(kind, {}), daily.get(kind, {})
+        dates = [date for date in sorted(whole) if date != day]
+        if days:
+            dates = [date for date in dates if date < min(days)][-1:]
+        if day in whole:
+            dates.append(day)
+        chosen[kind] = ([("all", date, whole[date]) for date in dates]
+                        + [("day", date, days[date]) for date in sorted(days)])
+    return chosen
 
 
 def match(rows, flags, points):
@@ -276,25 +297,25 @@ def match(rows, flags, points):
     return chosen, missing, unclear
 
 
-def apply(project, kind, days, day):
-    """Вносить топодані одного виду пунктів: набір за кожен день, поточними стають дані за day.
+def apply(project, kind, sets, day):
+    """Вносить набори топоданих одного виду пунктів, поточними стають дані ALL за day.
 
-    days: {дата: {номер: точка}}. Повертає рядки для звіту.
+    sets: список з choose_sets. Повертає рядки для звіту.
     """
     suffix, extra, counter, length, x, flags, short = PARTS[kind]
     rows = [list(r) for r in mesa.records(project, suffix, counter, length)]
     data = Attributes(project.with_suffix(extra), len(rows))
     places = [tuple(v / 100 for v in r[x:x + 3]) for r in rows]
-    notes, kept, past, ready, lacking = [], set(data.sets), [], 0, 0
+    notes, kept, past = [], set(data.sets), {"all": [], "day": []}
 
-    if day in days:
+    if any(part == "all" and date == day for part, date, _ in sets):
         backup = f"{PREFIX}BACKUP_{short}_PRIMARY"
         # наявний бекап може зберігати інші координати
         backup = add_set(data, backup, packed([v / 100 for v in r[x:x + 3]] for r in rows),
                          f"{backup}_{day:%d%m%Y}")
-    for date, points in sorted(days.items()):
+    for part, date, points in sets:
         chosen, missing, unclear = match(rows, flags, points)
-        name, spare = dated(kind, date)
+        name, spare = dated(kind, part, date)
         added = add_set(data, name, packed(chosen[i][:3] if i in chosen else ABSENT
                                            for i in range(len(rows))), spare)
         note = f"{added[len(PREFIX):]}: точок {len(chosen)}"
@@ -302,7 +323,8 @@ def apply(project, kind, days, day):
             note += f" (у проєкті вже є {name[len(PREFIX):]} з іншими даними, його не змінено)"
         elif added in kept:
             note += " (такий набір уже є в проєкті)"
-        if date == day:
+        current = part == "all" and date == day
+        if current:
             changed = 0
             for i, p in chosen.items():
                 place = [round(v * 100) for v in p[:3]]
@@ -314,18 +336,19 @@ def apply(project, kind, days, day):
             note += f", немає в проєкті {len(missing)}"
         if unclear:
             note += ", пропущено через повтор номера " + ", ".join(map(mesa.label, sorted(unclear)))
-        # звичайні попередні дні - одним рядком нижче
-        if date == day or added != name or unclear:
+        # звичайні попередні набори - одним рядком нижче
+        if current or added != name or unclear:
             notes.append(note)
-        if date != day:
-            past.append(date)
-            ready += added in kept
-            lacking = max(lacking, len(missing))
-    if past:
-        notes.append(f"{kind}: наборів за попередні дні {len(past)}, "
-                     f"від {past[0]:%d.%m.%Y} до {past[-1]:%d.%m.%Y}"
-                     + (f", з них уже були в проєкті {ready}" if ready else "")
-                     + (f", за день немає в проєкті до {lacking} точок" if lacking else ""))
+        if not current:
+            past[part].append((date, len(chosen), added in kept, len(missing)))
+    for part, what in (("all", f"{kind}_ALL, наборів за попередні дати"), ("day", f"{kind}, денних наборів")):
+        if found := past[part]:
+            lacking = max(m for *_, m in found)
+            ready = sum(known for _, _, known, _ in found)
+            notes.append(f"{what} {len(found)}, від {found[0][0]:%d.%m.%Y} до {found[-1][0]:%d.%m.%Y}, "
+                         f"точок у наборі від {min(n for _, n, _, _ in found)} до {max(n for _, n, _, _ in found)}"
+                         + (f", уже були в проєкті {ready}" if ready else "")
+                         + (f", немає в проєкті до {lacking} точок" if lacking else ""))
 
     project.with_suffix(extra).write_bytes(data.pack())
     project.with_suffix(suffix).write_bytes(
@@ -339,9 +362,9 @@ def apply(project, kind, days, day):
     return notes
 
 
-def verify(project, copy, history, day):
-    """Перечитує копію: змінитися мали лише координати за day, а набір має бути за кожен день."""
-    for kind, days in history.items():
+def verify(project, copy, chosen, day):
+    """Перечитує копію: змінитися мали лише координати за day, а набори мають бути всі з chosen."""
+    for kind, sets in chosen.items():
         suffix, extra, counter, length, x, _, _ = PARTS[kind]
         old = list(mesa.records(project, suffix, counter, length))
         new = list(mesa.records(copy, suffix, counter, length))
@@ -351,15 +374,16 @@ def verify(project, copy, history, day):
                 and (before.flag, before.shown) == (after.flag, after.shown)
                 and all(after.sets.get(name) == rows for name, rows in before.sets.items()))
         repeats = Counter(r[0] for r in old)
-        current = {}
-        for date, points in days.items():
-            name, spare = dated(kind, date)
+        current, target_points = {}, {}
+        for part, date, points in sets:
+            name, spare = dated(kind, part, date)
             rows = unpacked(after.sets[spare if spare in after.sets else name])
             found = {r[0]: place for r, place in zip(old, rows) if place != ABSENT}
             fine = (fine and all(n in points and same_place(place, points[n][:3])
                                  for n, place in found.items())
                     and all(repeats[n] != 1 for n in points.keys() - found.keys()))
-            if date == day:
+            if part == "all" and date == day:
+                target_points = points
                 current = {i for i, place in enumerate(rows) if place != ABSENT}
                 backup = packed([v / 100 for v in r[x:x + 3]] for r in old)
                 fine = fine and any(same_set(rows, backup) for name, rows in after.sets.items()
@@ -371,7 +395,7 @@ def verify(project, copy, history, day):
             fine = fine and row == same and same_place(
                 second, [v / 100 for v in new[row][x:x + 3]] if stood else first)
         for i, (a, b) in enumerate(zip(old, new)):
-            target = (same_place([v / 100 for v in b[x:x + 3]], days[day][a[0]][:3])
+            target = (same_place([v / 100 for v in b[x:x + 3]], target_points[a[0]][:3])
                       if i in current else b[x:x + 3] == a[x:x + 3])
             fine = fine and target and a[:x] == b[:x] and a[x + 3:] == b[x + 3:]
         if not fine:
@@ -414,12 +438,16 @@ def journal(history, reasons, day):
     return book
 
 
-def create(project, history, reasons, folder, day):
-    """Створює в порожній папці folder копію проєкту; повертає рядки для звіту."""
+def create(project, history, daily, reasons, folder, day):
+    """Створює в порожній папці folder копію проєкту; повертає рядки для звіту.
+
+    history: файли ALL за дні по day, daily: денні файли, {вид: {дата: точки}}.
+    """
+    chosen = choose_sets(history, daily, day)
     shutil.copytree(project.parent, folder)
     copy = folder / project.name
-    notes = [note for kind, days in history.items() for note in apply(copy, kind, days, day)]
-    verify(project, copy, history, day)
+    notes = [note for kind, sets in chosen.items() for note in apply(copy, kind, sets, day)]
+    verify(project, copy, chosen, day)
     table = folder / f"TOPO_HISTORY_{day:%d%m%Y}.xlsx"
     xlsx.write(table, journal(history, reasons, day))
     notes.append(f"коди, зсуви та причини за днями: {table.name} у папці копії")

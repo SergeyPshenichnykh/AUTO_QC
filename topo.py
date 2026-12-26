@@ -8,6 +8,7 @@ from collections import namedtuple
 from xml.etree import ElementTree
 
 import mesa
+import pairs
 import xlsx
 
 Staked = namedtuple("Staked", "x y z code")
@@ -40,6 +41,11 @@ BEYOND = {                                # таблиця точок поза �
 
 REMOVE = ("Лінія", "Пікет", "Номер", "X топо", "Y топо", "Z топо", "У файлах топозагону",
           "Розбито цього дня", "Дата розбивки", "Запис про випадання в Bias", "Дата в Bias")
+
+
+DAY_BLOCK = "Топозагін: звірка денних SPS/RPS з ALL"      # окремий блок журналу
+AGAINST = ("Пункти", "Лінія", "Пікет", "Розбіжність", "X за день", "Y за день", "Z за день", "Код за день",
+           "X в ALL", "Y в ALL", "Z в ALL", "Код в ALL", "Зсув, м", "Різниця висоти, м")
 
 
 class Remarks:
@@ -80,6 +86,11 @@ def find_files(folder):
     """{('RPs', 'day'|'all'): шлях, 'daily': шлях, 'bias': шлях}; повтори теж повертає."""
     found, twice = {}, []
     for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+        # у папці 19.12 могла лишитися вкладена папка 09.12: це дані за інший день
+        inner = [d for part in path.relative_to(folder).parts[:-1]
+                 if (m := pairs.FULL_DATE.fullmatch(part)) and (d := pairs.as_date(m))]
+        if inner and re.fullmatch(r"\d{4}-\d\d-\d\d", folder.name) and inner[-1] != folder.name:
+            continue
         if m := STAKED_NAME.match(path.name):
             key = (m[1][0].upper() + "Ps", "all" if m[2] else "day")
         elif re.match(r"daily.*\.xlsx$", path.name, re.I):
@@ -112,8 +123,8 @@ def read_staked(path):
     return points, twice, bad
 
 
-def history(root, day):
-    """Топодані на ПК за дні до day: ({вид: {дата: точки}}, [чого немає або не прочитано]).
+def stored(root, last, part):
+    """Файли ALL або денні (part: all, day) на ПК по дату last: ({вид: {дата: точки}}, [зауваження]).
 
     День без файлу лишається без даних, дані іншої дати замість нього не беруться.
     """
@@ -123,11 +134,11 @@ def history(root, day):
             date = dt.date.fromisoformat(folder.name)
         except ValueError:
             continue
-        if date >= day:
+        if date > last:
             break
         files, twice = find_files(folder)
         for kind in ("RPs", "SPs"):
-            if not (path := files.get((kind, "all"))):
+            if not (path := files.get((kind, part))):
                 continue
             stated = re.search(r"(\d\d)\.?(\d\d)\.?(\d{4})", path.name)
             if stated and "".join(stated.groups()) != f"{date:%d%m%Y}":
@@ -136,18 +147,39 @@ def history(root, day):
             points, repeated, bad = read_staked(path)
             if points:
                 found.setdefault(kind, {})[date] = points
-            if any(n.lower().startswith(f"{kind}_all".lower()) for n in twice):
-                notes.append(f"{date:%d.%m.%Y}: кілька файлів {kind}_ALL, взято {path.name}")
+            if any((m := STAKED_NAME.match(n)) and m[1].lower() == kind.lower() and bool(m[2]) == (part == "all")
+                   for n in twice):
+                notes.append(f"{date:%d.%m.%Y}: кілька файлів {kind}{'_ALL' if part == 'all' else ' за день'}, "
+                             f"взято {path.name}")
             if bad:
                 notes.append(f"{path.name}: незрозумілих рядків {len(bad)}, їх пропущено")
             if repeated:
                 notes.append(f"{path.name}: номери повторюються, взято останній рядок: "
                              + ", ".join(map(mesa.label, sorted(set(repeated))[:10])))
+    return found, notes
+
+
+def missing_days(days, first, last):
+    """Дати від first до last, яких немає в days, одним рядком."""
+    dates = (first + dt.timedelta(n) for n in range((last - first).days + 1))
+    return ", ".join(f"{date:%d.%m}" for date in dates if date not in days)
+
+
+def history(root, day):
+    """Файли ALL за дні до day: ({вид: {дата: точки}}, [чого немає або не прочитано])."""
+    found, notes = stored(root, day - dt.timedelta(1), "all")
     for kind, days in found.items():
-        first = min(days)
-        gaps = [first + dt.timedelta(n) for n in range((day - first).days)]
-        if gaps := [f"{date:%d.%m}" for date in gaps if date not in days]:
-            notes.append(f"немає {kind}_ALL, набору за ці дні не буде: {', '.join(gaps)}")
+        if gaps := missing_days(days, min(days), day - dt.timedelta(1)):
+            notes.append(f"немає {kind}_ALL, у таблиці змін цих дат не буде: {gaps}")
+    return found, notes
+
+
+def daily_files(root, day):
+    """Денні файли по day включно: ({вид: {дата: точки}}, [чого немає або не прочитано])."""
+    found, notes = stored(root, day, "day")
+    for kind, days in found.items():
+        if gaps := missing_days(days, min(days), day):
+            notes.append(f"немає денного файлу {kind}, набору за ці дні не буде: {gaps}")
     return found, notes
 
 
@@ -312,8 +344,80 @@ def compare(crew, name, staked, active, whole, dropped):
              [(n, f"{d:.1f} м") for d, n in moved if d > NOTICE], info=True)
 
 
+def differs(first, second):
+    """Що саме різне в одного пункту в денному файлі та в ALL."""
+    shift, rise = math.dist(first[:2], second[:2]), second.z - first.z
+    return "; ".join(filter(None, (
+        f"зсув {shift:.2f} м" if first[:2] != second[:2] else "",
+        f"висота {rise:+.2f} м" if first.z != second.z else "",
+        f"код {first.code} і {second.code}" if first.code != second.code else "")))
+
+
+def day_against_all(folder, earlier, day):
+    """Перша перевірка топозагону: денні файли SPs/RPs проти ALL за ту саму дату.
+
+    Повертає Remarks: info - підсумок для ПЗ і ПП, rows - таблиця розбіжностей із шапкою.
+    Відсутні файли як критичну помилку записує check, тут лише те, чого не звірено.
+    """
+    crew = Remarks()
+    crew.rows = [AGAINST]
+    files, _ = find_files(folder)
+    yesterday = earlier and (day - earlier[0]).days == 1
+    before = find_files(earlier[1])[0] if yesterday else {}
+
+    def report(name, title, items):
+        """items: [(номер, подробиця, точка за день або None, точка в ALL або None)]"""
+        crew.add(title, [(n, detail) for n, detail, _, _ in items])
+        for n, detail, first, second in items:
+            both = first and second
+            crew.rows.append((name, *mesa.split(n), detail or title, *(first or [None] * 4), *(second or [None] * 4),
+                              round(math.dist(first[:2], second[:2]), 2) if both else None,
+                              round(second.z - first.z, 2) if both else None))
+
+    for kind, name, _ in KINDS:
+        data = {}
+        for part in ("day", "all"):
+            if (kind, part) in files:
+                points, _, bad = read_staked(files[kind, part])
+                if bad or not points:
+                    crew.skipped.append(f"{files[kind, part].name}: " + (
+                        f"не прочитано рядків {len(bad)}" if points else "жодного пункту не прочитано"))
+                if points:
+                    data[part] = points
+        today, total = data.get("day"), data.get("all")
+        if total is None:
+            crew.skipped.append(f"{name}: немає придатного файлу {kind}_ALL"
+                                + ("" if today else f" і денного файлу {kind}"))
+            continue
+        if today:
+            crew.done = True
+            absent = sorted(today.keys() - total.keys())
+            other = [n for n in sorted(today.keys() & total.keys()) if today[n] != total[n]]
+            report(name, f"{name} є у файлі за день, але немає в {kind}_ALL",
+                   [(n, "", today[n], None) for n in absent])
+            report(name, f"{name}: дані у файлі за день і в {kind}_ALL різні",
+                   [(n, differs(today[n], total[n]), today[n], total[n]) for n in other])
+            line = (f"{name}: у файлі за день {len(today)}, з них є в {kind}_ALL {len(today) - len(absent)}, "
+                    f"координати, висота і код однакові у {len(today) - len(absent) - len(other)}")
+        else:
+            line = f"{name}: придатного денного файлу {kind} немає"
+        # у зворотному напрямку: чи все нове в ALL є в денному файлі
+        old = read_staked(before[kind, "all"])[0] if (kind, "all") in before else None
+        if old:
+            crew.done, since = True, f"{earlier[0]:%d.%m}"
+            extra = [n for n in sorted(total) if total[n] != old.get(n) and n not in (today or {})]
+            report(name, f"{name} додано або змінено в {kind}_ALL проти {since}, але у файлі за день їх немає",
+                   [(n, "змінено" if n in old else "новий", None, total[n]) for n in extra])
+            line += f"; нових або змінених у {kind}_ALL проти {since}, яких немає за день: {len(extra)}"
+        else:
+            crew.skipped.append(f"чи всі нові {name} з {kind}_ALL є у файлі за день: на ПК немає придатного "
+                                f"{kind}_ALL за попередній день")
+        crew.info.append(line)
+    return crew
+
+
 def check(folder, earlier, day, ideal_folder, project, agreed, dropped, limits):
-    """Перевіряє папку топозагону за день.
+    """Перевіряє папку топозагону за день. Денні файли проти ALL раніше звіряє day_against_all.
 
     earlier: (дата, папка) попередніх даних або None;
     project: {'S': (активні, усі), 'R': (активні, усі)} пункти проєкту MESA або None;
@@ -365,9 +469,6 @@ def check(folder, earlier, day, ideal_folder, project, agreed, dropped, limits):
     if not earlier:
         crew.skipped.append("зміни проти попередніх даних: на ПК немає даних топозагону "
                             "за попередні дні")
-    elif (day - earlier[0]).days != 1:
-        crew.skipped.append("чи всі нові пункти у файлах ALL є у файлі за день: на ПК немає даних "
-                            f"топозагону за попередній день, останні за {earlier[0]:%d.%m.%Y}")
     before, _ = find_files(earlier[1]) if earlier else ({}, [])
     ideal_s, _ = mesa.read_points(mesa.one_file(ideal_folder, ".sps"), "S")
     ideal_r, _ = mesa.read_points(mesa.one_file(ideal_folder, ".rps"), "R")
@@ -426,11 +527,6 @@ def check(folder, earlier, day, ideal_folder, project, agreed, dropped, limits):
             if (kind, "all") not in files:
                 crew.critical.append((0, f"немає файлу {kind}_ALL за {day:%d.%m.%Y}"))
             crew.skipped.append(f"немає придатного {kind}_ALL за {day:%d.%m.%Y}: {name} за весь проєкт")
-        else:
-            crew.add(f"{name} є у файлі за день, але немає в {kind}_ALL",
-                     [(n, "") for n in sorted(today.keys() - total.keys())])
-            crew.add(f"{name}: дані у файлі за день і в {kind}_ALL різні",
-                     [(n, "") for n in sorted(today.keys() & total.keys()) if today[n] != total[n]])
         everything = {**(total or {}), **today}
 
         # проти попередніх даних топозагону
@@ -442,11 +538,6 @@ def check(folder, earlier, day, ideal_folder, project, agreed, dropped, limits):
             since = f"{earlier[0]:%d.%m}"
             crew.add(f"{name} зникли з {kind}_ALL проти {since}",
                      [(n, "") for n in sorted(old.keys() - total.keys())])
-            if (day - earlier[0]).days == 1:
-                crew.add(f"{name} додано або змінено в {kind}_ALL проти {since}, "
-                         "але у файлі за день їх немає",
-                         [(n, "змінено" if n in old else "новий") for n in sorted(total)
-                          if total[n] != old.get(n) and n not in today])
 
         # допуски
         far = {n: detail + (f"; Bias: {reasons[n][0]}" if n in reasons

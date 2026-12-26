@@ -2,8 +2,8 @@
 """Щоденний звіт: вносить дані дня у вкладку «Заповнювати» копії шаблону й ставить карти та фото.
 
 У таблицях змінюються лише значення: дата звіту й періоди дощу на «Дейлік» і графи погоди, ф.с.,
-топозагону, обладнання й буріння на «Заповнювати». Формули й підписи лишаються як у файлі-основі.
-Карти, фото, рисунок погоди і сторінки для друку складає form.py.
+топозагону, обладнання й буріння на «Заповнювати». Затверджену форму таблиць наводить tables.py,
+карти, фото, рисунок погоди і сторінки для друку складає form.py. Шаблон не змінюється.
 """
 import datetime as dt
 import os
@@ -17,6 +17,7 @@ from xml.sax.saxutils import escape
 import form
 import maps
 import mesa
+import tables
 import topo
 import weather
 import xlsx
@@ -321,6 +322,32 @@ def fill_field(data, rows, day, field, drilled):
     return data, notes
 
 
+def fill_history(data, rows, days, history):
+    """Дні з дейліків, складених до програми. Вносить лише в порожні клітинки і замість нуля."""
+    cells, added = numbers(data), []
+    for date in sorted(days):
+        before = data
+        for column, value in history.get(date.isoformat(), {}).items():
+            address = f"{column}{rows[date]}" if re.fullmatch(r"[A-Z]{1,2}", column) else None
+            if address and (empty(data, address) or value and cells.get(address) == 0):
+                data = put(data, address, value)
+        if data != before:
+            added.append(f"{date:%d.%m}")
+    return data, [f"внесено з дейліків, складених раніше: {', '.join(added)}"] if added else []
+
+
+def drop_calc_chain(book, changed):
+    """Прибирає перелік формул: після зміни формул він хибний, Excel складе його сам."""
+    name = "xl/calcChain.xml"
+    if name not in book.namelist():
+        return set()
+    for part, pattern in (("[Content_Types].xml", r"<Override\b[^>]*calcChain\.xml[^>]*>"),
+                          ("xl/_rels/workbook.xml.rels", r"<Relationship\b[^>]*calcChain\.xml[^>]*>")):
+        text = changed.get(part) or book.read(part).decode("utf-8")
+        changed[part] = re.sub(pattern + r"(?:</\w+>)?", "", text)
+    return {name}
+
+
 def fill_rain(main, shared, sky, fresh):
     """Періоди дощу на «Дейлік». Новий файл (fresh) починаємо з порожніх, заповнені вручну не чіпаємо."""
     texts = form.cell_texts(main, shared)
@@ -366,7 +393,14 @@ def fill(folder, day, stamp, set_aside, drilled=None, field=None):
         main, data, whole = (book.read(p).decode("utf-8")
                              for p in (paths[MAIN], paths[INPUT], "xl/workbook.xml"))
         shared = book.read("xl/sharedStrings.xml").decode("utf-8")
-    original = main, data
+        original, pies = (main, data), {}
+        restyled = not tables.is_ready(main, shared)
+        if restyled:
+            main = tables.approved(main, shared, book.read("xl/styles.xml").decode("utf-8"), INPUT)
+            pies = tables.charts(book)
+            data = tables.approved_input(data)
+            notes.append("таблиці приведено до затвердженої форми")
+    history = tables.history()
     if day not in date_rows(data):
         data = add_dates(data, day)
     month_end = (day.replace(day=1) + dt.timedelta(days=31)).replace(day=1) - dt.timedelta(days=1)
@@ -397,12 +431,29 @@ def fill(folder, day, stamp, set_aside, drilled=None, field=None):
         data, about = fill_drilled(data, rows, day, drilled)
     else:
         about = ["УВАГА, буріння не внесено: немає придатного файлу буріння"]
+    past = [d for d in rows if d < day]
+    data, said = fill_history(data, rows, past, history)
+    about += said
     if field.get("meteo"):
         field["weather"], said = weather.day_weather(field["meteo"], day)
         about += said
     data, said = fill_field(data, rows, day, field, drilled)
+    about += said
+    data, said = fill_history(data, rows, [day], history)
+    if restyled or base != target:              # тривоги й коментар у файлі-основі за інший день
+        for address in [*tables.ALERTS, tables.COMMENT]:
+            if not empty(main, address):
+                main = put(main, address, None)
+    if empty(main, tables.COMMENT) and (comment := history.get(day.isoformat(), {}).get("comment")):
+        main = put(main, tables.COMMENT, comment)
     main, wet = fill_rain(main, shared, field.get("weather"), base != target)
     about += said + wet
+    counted = {c: sum(numbers(data).get(f"{c}{n}", 0) for n in rows.values()) for c in DRILLED}
+    known = {c: sum(h.group == kind for d, holes in drilled.days.items() if d <= day for h in (holes or {}).values())
+             for c, kind in DRILLED.items()} if drilled else None
+    if known and sum(known.values()) != sum(counted.values()):
+        known = None                            # різна кількість: лишаємо внесене, про різницю вже сказано
+    main = tables.drilled_total(main, INPUT, counted, known)
     if numbers(main).get(DATE_CELL) != serial(day):
         main = put(main, DATE_CELL, serial(day))
 
@@ -432,7 +483,7 @@ def fill(folder, day, stamp, set_aside, drilled=None, field=None):
                      + "; ".join(differ))
 
     notes += about
-    changed, added, removed = {paths[MAIN]: main, paths[INPUT]: data}, {}, set()
+    changed, added, removed = {paths[MAIN]: main, paths[INPUT]: data, **pies}, {}, set()
     if field.get("maps") and maps.has_pillow():
         with zipfile.ZipFile(base) as book:
             try:
@@ -446,6 +497,8 @@ def fill(folder, day, stamp, set_aside, drilled=None, field=None):
         notes += said
     else:
         notes.append("УВАГА, карти й фото не вставлено: немає Pillow")
+    with zipfile.ZipFile(base) as book:
+        removed = removed | drop_calc_chain(book, changed)
     # формули перерахує Excel під час відкриття
     whole = re.sub(r'\s+fullCalcOnLoad="[^"]*"', "", whole)
     whole = re.sub(r"<calcPr\b", '<calcPr fullCalcOnLoad="1"', whole, count=1)
@@ -463,6 +516,5 @@ def fill(folder, day, stamp, set_aside, drilled=None, field=None):
         fresh.unlink(missing_ok=True)
     notes.append(f"Файл: {target}")
     notes.append("Вручну: коментар, тривоги, витрати часу, забраковані й прийняті ф.с., "
-                 "втрачене і знайдене обладнання" + ("" if base == target else
-                 ". Коментар і тривоги зараз з файлу-основи, оновіть їх"))
+                 "втрачене і знайдене обладнання")
     return target, notes

@@ -52,6 +52,7 @@ import xlsx
 BASE = Path(__file__).resolve().parent
 CONFIG_FILE = BASE / "config.json"       # підключення
 SOURCES_FILE = BASE / "sources.json"     # які папки сервера куди копіювати
+LISTS_FILE = BASE / "server_lists.json"  # що було в папках сервера минулого разу; можна стерти
 REPORTS = BASE / "Logs"                    # звіти про роботу програми, по папці на дату
 MAPS = BASE.parent / "04_Maps"            # підкладка і карти, по папці на дату
 PHOTOS = BASE.parent / "06_Photo_for_Daily_Report"  # 2-4 фото для дейліка, папка РРРРММДД
@@ -227,6 +228,7 @@ class Server:
         self.use_mlsd = True
         self.keep_lists = False          # запуск за кількома датами: не перечитувати папки щоразу
         self.lists = {}
+        self.seen = {}                   # {корінь: (папки, файли)} останнього перегляду
         self.down = False                # зв'язку немає: доки не відновиться, лише по одній спробі
         self.cut = False                 # останню папку прочитано не повністю через обрив зв'язку
 
@@ -370,23 +372,42 @@ class Server:
             return parse_list(raw.decode("latin-1"))
         return self.retry(run)
 
-    def walk(self, root):
-        """(files, problems) для всього дерева; за потреби з нещодавно прочитаного списку."""
-        made, files, problems = self.lists.get(root, (None, [], []))
-        if not self.keep_lists or made is None or time.monotonic() - made > LIST_MINUTES * 60:
-            files, problems = self.read_tree(root)
+    def walk(self, root, days=None):
+        """(files, problems) для дерева; за потреби з нещодавно прочитаного списку.
+
+        days: потрібні дати. Папки інших дат, відомі й не змінені з минулого разу, не
+        перечитуються, їхні файли беруться зі списку на ПК. None: читати все.
+        """
+        made, covered, files, problems = self.lists.get(root, (None, (), [], []))
+        known = covered is None or days is not None and set(days) <= set(covered)
+        if (not self.keep_lists or made is None or not known
+                or time.monotonic() - made > LIST_MINUTES * 60):
+            files, problems = self.read_tree(root, days)
             if self.cut:                 # неповний список не запам'ятовуємо
                 self.lists.pop(root, None)
             else:
-                self.lists[root] = time.monotonic(), files, problems
+                self.lists[root] = time.monotonic(), days, files, problems
         return [dict(f) for f in files], list(problems)
 
-    def read_tree(self, root):
+    def read_tree(self, root, days=None):
         files, problems, self.cut = [], [], False
-        stack = [(root, 0)]
-        folders = 0
+        self.seen.pop(root, None)
+        opened = []
+        memory = load_lists()
+        before = memory.get(root, {})
+        fresh, foreign = {}, other_days(root, days)
+        stack = [(root, 0, None)]
+        folders = skipped = 0
         while stack:
-            path, depth = stack.pop()
+            path, depth, changed = stack.pop()
+            if foreign and changed and (branch := known_branch(before, path, changed)):
+                if all(foreign(folder) for folder in branch):
+                    skipped += len(branch)
+                    for folder, entry in branch.items():
+                        fresh[folder] = entry
+                        opened.append(folder)
+                        files += known_files(folder, entry)
+                    continue
             try:
                 entries = self.list_dir(path)
             except (UserError, *NETWORK_ERRORS) as exc:
@@ -395,24 +416,37 @@ class Server:
                 problems.append((path, " ".join(str(exc).split())))
                 self.cut |= not isinstance(exc, ftplib.error_perm)
                 if isinstance(exc, UserError):       # підключення немає, решту папок не прочитати
-                    problems += [(rest, "немає зв'язку із сервером") for rest, _ in stack]
+                    problems += [(rest, "немає зв'язку із сервером") for rest, *_ in stack]
                     break
                 continue
             folders += 1
+            opened.append(path)
+            inside = {"changed": changed, "files": [], "folders": []}
+            whole = True                 # папку з незрозумілим вмістом щоразу читаємо заново
             for kind, name, size, modified in entries:
                 if kind == "dir" and name.startswith("@"):
                     continue             # службові папки NAS: кошик, знімки
                 full = path.rstrip("/") + "/" + name
+                seconds = modified.timestamp() if modified else None
                 if kind == "file":
                     files.append({"path": full, "size": size, "modified": modified})
+                    inside["files"].append([name, size, seconds])
                 elif kind == "dir" and depth < MAX_DEPTH:
-                    stack.append((full, depth + 1))
+                    stack.append((full, depth + 1, seconds))
+                    inside["folders"].append(name)
                 else:
                     problems.append((full, "пропущено (посилання, невідомий тип "
                                            "або завелика вкладеність)"))
+                    whole = False
+            if whole:
+                fresh[path] = inside
             print(f"\r  папок: {folders}, файлів: {len(files)}   ", end="", flush=True)
-        print()
+        print(f"\r  папок прочитано: {folders}, без змін з минулого разу: {skipped}, файлів: {len(files)}"
+              if skipped else "")
+        memory[root] = {**before, **fresh} if self.cut else fresh
+        save_lists(memory)
         files.sort(key=lambda f: f["path"])
+        self.seen[root] = opened, files
         return files, problems
 
     def download(self, item, target):
@@ -615,14 +649,15 @@ def any_date(day, short=True):
 def date_matcher(day):
     """Чи належить шлях до дати day.
 
-    Вирішує повна дата папки; якщо її немає, повна дата в назві файлу;
+    Вирішує повна дата найглибшої датованої папки; якщо її немає, повна дата в назві файлу;
     коротка дата (18_12) враховується, лише коли повних немає.
     """
     dated, full, brief = any_date(day, False), date_pattern(day, False), date_pattern(day)
 
     def matches(name):
         folder = name.rpartition("/")[0]
-        for part in (folder, name):
+        # папка 20261209 усередині 20261219 - це дані за 09.12, а не за 19.12
+        for part in (*reversed(folder.split("/")), name):
             if dated.search(part):
                 return bool(full.search(part))
         return bool(brief.search(name))
@@ -685,6 +720,61 @@ def load_config():
 def save_config(cfg):
     CONFIG_FILE.write_text(
         json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ---------------------------------------------------------------- що вже відомо про папки сервера
+
+def load_lists():
+    """{корінь: {папка: {"changed", "files", "folders"}}} з минулих запусків; {} якщо списку немає."""
+    try:
+        lists = json.loads(LISTS_FILE.read_text(encoding="utf-8"))
+        for folders in lists.values():
+            for entry in folders.values():
+                entry["changed"], entry["folders"], [(n, s, t) for n, s, t in entry["files"]]
+        return lists
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}                        # тоді папки просто читаються повністю
+
+
+def save_lists(lists):
+    part = LISTS_FILE.with_name(LISTS_FILE.name + ".part")
+    try:
+        part.write_text(json.dumps(lists), encoding="utf-8")
+        os.replace(part, LISTS_FILE)
+    except OSError as exc:
+        print(f"  Список папок сервера не збережено, наступного разу він читатиметься повністю: {exc}")
+
+
+def known_branch(before, path, changed):
+    """{папка: запис} для path і всього в ній; None, якщо щось невідоме або папку змінено."""
+    if path not in before or before[path]["changed"] != changed:
+        return None
+    branch, stack = {}, [path]
+    while stack:
+        folder = stack.pop()
+        if folder not in before:
+            return None
+        branch[folder] = before[folder]
+        stack += [f"{folder}/{name}" for name in before[folder]["folders"]]
+    return branch
+
+
+def known_files(folder, entry):
+    return [{"path": f"{folder}/{name}", "size": size,
+             "modified": None if seconds is None else dt.datetime.fromtimestamp(seconds, dt.timezone.utc)}
+            for name, size, seconds in entry["files"]]
+
+
+def other_days(root, days):
+    """Перевірка: у шляху папки є повна дата і вона не з days. None, якщо потрібні всі дати."""
+    if days is None:
+        return None
+    rules = [(any_date(day, False), date_matcher(day)) for day in days]
+
+    def check(folder):
+        name = date_name(root, folder + "/")
+        return all(dated.search(name) and not wanted(name) for dated, wanted in rules)
+    return check
 
 
 # ---------------------------------------------------------------- тимчасова папка
@@ -1060,7 +1150,7 @@ def filter_guide(copy, home, day, project):
 
 
 def topo_copy(project, staked, root, day, stamp, quantum=None):
-    """Копія проєкту MESA з топоданими за всі дні до day в альтернативних координатах.
+    """Копія проєкту MESA з денними топоданими по day в альтернативних координатах.
 
     root: папка топозагону на ПК; поточними в копії стають координати staked за day.
     У копії також вимкнено випавші ПП, Dead_R містить лише їх, а стан нод є в атрибутах.
@@ -1086,10 +1176,12 @@ def topo_copy(project, staked, root, day, stamp, quantum=None):
         history, gaps = topo.history(root, day)
         for kind, points in staked.items():
             history.setdefault(kind, {})[day] = points
+        daily_sets, lacks = topo.daily_files(root, day)
+        gaps += lacks
         reasons = topo.day_reasons(root / day.isoformat())
         points = history.get("RPs", {})
         sheets = receivers.node_files(quantum and quantum["out"], min(points, default=day), day)
-        mark = alternates.fingerprint(original, history, reasons, receivers.inputs(dropped, sheets))
+        mark = alternates.fingerprint(original, history, daily_sets, reasons, receivers.inputs(dropped, sheets))
         near = sorted(home.iterdir()) if home.is_dir() else []
         latest = [(next((p for p in near if p.name.startswith(name) and ".part_" not in p.name
                          and alternates.is_current(p, mark)), None), purpose) for name, purpose in plan]
@@ -1099,7 +1191,7 @@ def topo_copy(project, staked, root, day, stamp, quantum=None):
             filter_guide(latest[0][0] / original.name, home, day, project)
             return
         home.mkdir(parents=True, exist_ok=True)
-        notes = alternates.create(original, history, reasons, fresh[0], day)
+        notes = alternates.create(original, history, daily_sets, reasons, fresh[0], day)
         copy = fresh[0] / original.name
         more, failed = receivers.apply(copy, dropped, sheets, points,
                                        quantum["limits"]["node_radius"] if quantum else 0, day)
@@ -1210,10 +1302,38 @@ def retyped_block(retyped, no_bias):
     return block
 
 
+def check_day_files(results, crew, day):
+    """Перший крок перевірки топозагону: денні файли SPs/RPs проти ALL, окремим блоком журналу."""
+    block, folder = own_block(topo.DAY_BLOCK), crew["source"]["out"]
+    say("\nЗВІРКА ДЕННИХ ФАЙЛІВ SPS/RPS З ALL")
+    block["skipped"] = list(crew["broken"])
+    if not topo.find_files(folder / day.isoformat())[0] or not (crew["chosen"] or crew["local"]):
+        block["skipped"] = block["skipped"] or [f"немає файлів топозагону за {day:%d.%m.%Y}"]
+    else:
+        try:
+            found = topo.day_against_all(folder / day.isoformat(), earlier_topo(folder, day), day)
+            block["remarks"], block["info"], block["table"] = found.notes, found.info, found.table
+            block["skipped"] += found.skipped
+            block["done"], block["against"] = found.done, found.rows
+        except (OSError, ValueError, mesa.MesaError) as exc:
+            not_checked(block, f"звірку денних файлів з ALL перервано ({exc})", 1)
+    for text in block["info"]:
+        say(f"  {text}")
+    for text in block["remarks"]:
+        say(f"  РОЗБІЖНІСТЬ: {text}")
+    for text in block["skipped"]:
+        say(f"  не звірено: {text}")
+    if block["done"] and not block["remarks"]:
+        say("  розбіжностей немає" + (" у тому, що звірено" if block["skipped"] else ""))
+    results.insert(results.index(crew), block)
+
+
 def check_topo(results, day, stamp):
     """Перевіряє топозагін і розподіляє ПЗ за межами допуску з проєкту MESA."""
     project = next((r for r in results if r["source"]["sps"]), None)
     crew = next((r for r in results if r["source"]["check"] == "topo"), None)
+    if crew:
+        check_day_files(results, crew, day)
     if not project or not project["source"]["ideal"]:
         if crew:
             not_checked(crew, "у sources.json не вказано папку ідеальних SPS", 1)
@@ -1488,7 +1608,7 @@ def drilling_file(folder, day):
 
 def check_drilled_places(crew, results, days, dated, day):
     """Координати у файлі буріння проти топозагону; допуск той самий, що для ПЗ уздовж лінії."""
-    survey = next((r for r in results if r["source"]["check"] == "topo"), None)
+    survey = next((r for r in results if r["source"]["check"] == "topo" and "out" in r["source"]), None)
     project = next((r for r in results if r["source"]["sps"]), None)
     staked = drilling.positions(survey["source"]["out"], max(day, dated)) if survey else {}
     if not staked:
@@ -1789,14 +1909,14 @@ def local_files(source, day):
                   and not any("_unpacked" in part for part in p.relative_to(folder).parts[:-1]))
 
 
-def source_files(server, source):
-    """(файли, не прочитані шляхи) джерела; дві папки зводяться в один список."""
+def source_files(server, source, days=None):
+    """(файли, не прочитані шляхи) джерела; дві папки зводяться в один список. days: див. walk."""
     if not source["mirror"]:
-        return server.walk(source["root"])
+        return server.walk(source["root"], days)
     roots, lists, problems, broken = (source["root"], source["mirror"]), [], [], []
     for root in roots:
         try:
-            files, unread = server.walk(root)
+            files, unread = server.walk(root, days)
         except (UserError, *NETWORK_ERRORS) as exc:
             files, unread = [], [(root, str(exc))]
             broken.append(show(str(exc)))
@@ -1805,6 +1925,54 @@ def source_files(server, source):
     if len(broken) == 2:
         raise UserError("; ".join(broken))
     return pairs.merge(*lists, roots, NAMES), problems
+
+
+def astray_folders(root, folders):
+    """[(папка, її дата, дата папки навколо або None, де її місце)] для папок дат не на своєму місці.
+
+    Не на своєму місці: папка дати всередині папки іншої дати або в папці іншого місяця.
+    """
+    found, months = [], {}
+    base = root.rstrip("/")
+    for folder in folders:
+        above, _, name = folder.rpartition("/")
+        kind, value = NAMES.part(name)
+        if kind == "month" and folder != base:
+            months.setdefault((above, value), folder)
+    for folder in sorted(folders):
+        parts = [(NAMES.part(p), i) for i, p in enumerate(pairs.below(root, folder).split("/")) if p]
+        if not parts or parts[-1][0][0] != "day":
+            continue
+        own = dt.date.fromisoformat(parts[-1][0][1])
+        names = pairs.below(root, folder).split("/")
+        days = [(value, i) for (kind, value), i in parts[:-1] if kind == "day"]
+        month = next(((value, i) for (kind, value), i in reversed(parts[:-1]) if kind == "month"), None)
+        around = next((dt.date.fromisoformat(v) for v, _ in reversed(days) if v != own.isoformat()), None)
+        if not around and (days or not month or month[0] == own.month):
+            continue
+        # місце: поруч з іншими днями, у папці свого місяця, якщо сервер ділиться на місяці
+        if month:
+            above = "/".join([base, *names[:month[1]]])
+            place = months.get((above, own.month))
+        else:
+            place = "/".join([base, *names[:days[0][1]]])
+        found.append((folder, own, around, show(place) + "/" if place else f"папка місяця {own:%m.%Y}"))
+    return found
+
+
+def astray_remarks(server, result, day):
+    """Папки не на своєму місці: критична помилка для дат, яких це стосується, інакше зауваження."""
+    source = result["source"]
+    for root in filter(None, (source["root"], source["mirror"])):
+        for folder, own, around, place in astray_folders(root, server.seen.get(root, ((), ()))[0]):
+            text = (f"папка не на своєму місці на сервері: {show(folder)}. Це папка за {own:%d.%m.%Y}, а лежить "
+                    + (f"усередині папки за {around:%d.%m.%Y}" if around else "у папці іншого місяця")
+                    + f". Її треба перенести сюди: {place}")
+            result["astray"].append(text)
+            if day in (own, around):
+                result["critical"].append((1, text))
+            else:
+                result["remarks"].append(text)
 
 
 def mirror_notes(result):
@@ -1831,14 +1999,14 @@ def mirror_notes(result):
 def scan(server, source, day):
     """Перелічує папку на сервері й відбирає файли за дату."""
     root = source["root"]
-    found = {"source": source, "chosen": [], "local": [], "by_time": 0,
+    found = {"source": source, "chosen": [], "local": [], "by_time": 0, "astray": [], "seen": [],
              "problems": [], "error": "", "near": [], "files": [], "remarks": [],
              "info": [], "table": [], "paths": None, "whole": None,
              "beyond": {}, "remove": [], "control": {}, "project": None, "out": [],
              "done": False, "skipped": [], "broken": [], "critical": []}
     print(f"\nПереглядаю: {source['name']}")
     try:
-        files, found["problems"] = source_files(server, source)
+        files, found["problems"] = source_files(server, source, [day])
     except (UserError, *NETWORK_ERRORS) as exc:
         if not local_files(source, day):
             found["error"] = show(str(exc))
@@ -1875,6 +2043,9 @@ def scan(server, source, day):
             near = day + dt.timedelta(days=shift)
             if any(map(date_matcher(near), names)):
                 found["near"].append(f"{near:%d.%m}")
+    found["seen"] = [(root, f) for root in filter(None, (source["root"], source["mirror"]))
+                     for f in server.seen.get(root, ((), ()))[1]]
+    astray_remarks(server, found, day)
     upload_remarks(found, day)
     if found["problems"]:
         found["skipped"].append(f"частина папки на сервері: не прочитано шляхів {len(found['problems'])}"
@@ -1914,7 +2085,7 @@ def misplaced(day):
     def check(name):
         folder, _, file = name.rpartition("/")
         exact = dated.search(file)
-        if folder and this_day(folder):
+        if folder and this_day(folder + "/"):
             if exact and not full.search(file):
                 return f"лежить у папці за {day:%d.%m}, але в назві інша дата: {exact[0]}"
             for other, pattern in near:
@@ -1951,9 +2122,9 @@ def upload_remarks(result, day):
     elif r["source"]["sps"] and not any(extension(f["path"]) in ARCHIVES for f in r["chosen"]):
         r["critical"].append((0, f"немає архіву проєкту MESA за {day:%d.%m.%Y} (zip, 7z або rar)"))
     check = misplaced(day)
-    for item in r["files"]:
-        if problem := check(date_name(root, item["path"])):
-            notes.append(f"{show(relative_to(root, item['path']))}: {problem}")
+    for top, item in r["seen"]:              # обидві папки сервера, з повним шляхом
+        if problem := check(date_name(top, item["path"])):
+            notes.append(f"файл не на своєму місці на сервері: {show(item['path'])}: {problem}")
     for item in r["chosen"]:
         name = show(relative_to(root, item["path"]))
         if item["size"] == 0:
@@ -2416,17 +2587,18 @@ def named_days(files, root):
     return days
 
 
-def data_days(server, sources):
+def data_days(server, sources, limits=None):
     """Дати, за які є дані на сервері або на ПК.
 
     Повертає ({дата: {джерело: [файли сервера]}}, джерела, які не прочитано).
     """
     days, unread = {}, []
+    wanted = limits and [limits[0] + dt.timedelta(days=n) for n in range((limits[1] - limits[0]).days + 1)]
     for source in sources:
         name = source["name"]
         print(f"\nПереглядаю: {name}")
         try:
-            files, problems = source_files(server, source)
+            files, problems = source_files(server, source, wanted)
             if problems:
                 unread.append(f"{name}: не прочитано вкладених шляхів {len(problems)}")
             for day, items in named_days(files, source["root"]).items():
@@ -2471,7 +2643,7 @@ def to_download(sources, found, days):
 
 def choose_days(server, sources, limits):
     """Показує знайдені дати й чекає згоди. Повертає (дати, дні без даних) або None."""
-    found, unread = data_days(server, sources)
+    found, unread = data_days(server, sources, limits)
     for text in unread:
         show_lines(f"  ПОМИЛКА, перелік дат може бути неповний. {text}")
     today = dt.date.today()
