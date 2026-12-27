@@ -39,7 +39,7 @@ BLACK, WHITE = (0, 0, 0), (255, 255, 255)
 MAGENTA = (255, 0, 255)
 RED = (255, 0, 0)
 AGAIN = (150, 255, 70)          # салатовий
-PLACE = "Назва родовища"
+PLACE = "Скоробагатьківське нафтогазоконденсатне родовище"
 
 # edge: колір обводки або None, width: її товщина в пікселях карти
 Style = namedtuple("Style", "fill diameter shape edge width", defaults=(None, 0))

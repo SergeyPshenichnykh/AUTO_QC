@@ -21,7 +21,7 @@ KEYS = ("ecowitt_application_key", "ecowitt_api_key")
 STATIONS = "ecowitt_stations"               # у config.json: які станції враховувати
 # порожні ключі програма сама допише в config.json, щоб було куди їх вставити
 DEFAULTS = {**dict.fromkeys(KEYS, ""),
-            STATIONS: ["Station 1", "Station 2"]}
+            STATIONS: ["Bodacva", "Gaivchina", "Promisel", "Railway", "Station", "Vasylky", "Zavodcke"]}
 UNITS = {"temp_unitid": 1, "wind_speed_unitid": 6, "rainfall_unitid": 12}      # °C, м/с, мм
 # величина -> де вона у відповіді; другий варіант для станцій з п'єзодатчиком дощу
 FIELDS = {"temperature": ("outdoor.temperature",), "speed": ("wind.wind_speed",), "gust": ("wind.wind_gust",),

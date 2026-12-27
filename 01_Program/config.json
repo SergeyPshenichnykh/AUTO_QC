@@ -1,0 +1,21 @@
+{
+  "host": "85.209.44.38",
+  "port": 2121,
+  "user": "QC",
+  "tls_mode": "explicit",
+  "cert_sha256": "fefa36cc9ad1b1da06bb3de55a58cb69bb4b918d56f92e489f56e0192c9eecf0",
+  "ecowitt_application_key": "",
+  "ecowitt_api_key": "",
+  "ecowitt_stations": [
+    "Bodacva",
+    "Gaivchina",
+    "Promisel",
+    "Railway",
+    "Station",
+    "Vasylky",
+    "Zavodcke"
+  ],
+  "pass": "",
+  "remote_dir": "/UAGEO QC/002_Skorobagatkivska_3D/05_Topo/02_From_Topo/01_December",
+  "local_dir": "../02_Field_Data/01_Topo"
+}

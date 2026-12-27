@@ -20,9 +20,9 @@ import urllib.request
 from pathlib import Path
 
 FOLDER = Path(__file__).resolve().parent.parent / "02_Field_Data" / "06_Alerts"
-AREA = "Район"                      # так район підписано в дейліку
-OBLAST, RAION, HROMADA = "Область", "Район", "Громада"
-SITE = "https://alerts.na-agency.com/region/0-raion"
+AREA = "Миргородський"                      # так район підписано в дейліку
+OBLAST, RAION, HROMADA = "Полтавська область", "Миргородський район", "Заводська"
+SITE = "https://alerts.na-agency.com/region/108-myrhorodskyi-raion"
 SPARE = ("https://raw.githubusercontent.com/Vadimkin/ukrainian-air-raid-sirens-dataset/main/"
          "datasets/official_data_uk.csv")
 NAMES = {SITE: "alerts.na-agency.com", SPARE: "офіційні дані ukrainealarm.com (GitHub)"}

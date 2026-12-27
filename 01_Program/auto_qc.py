@@ -71,9 +71,9 @@ MIN_FREE = 3 * 1024 ** 3                 # якщо місця менше, за�
 LIST_MINUTES = 30                        # стільки хвилин такий запуск не перечитує папки сервера
 RECONNECT_MINUTES = (1, 5, 10)           # паузи перед новими спробами, коли сервер недоступний
 DEFAULTS = {
-    "host": "ftp.example.com",
-    "port": 21,
-    "user": "user",
+    "host": "85.209.44.38",
+    "port": 2121,
+    "user": "QC",
     "tls_mode": "auto",          # auto / explicit / implicit
     "cert_sha256": "",           # заповнюється, якщо ви підтвердили сертифікат
     **ecowitt.DEFAULTS,          # ключі й перелік метеостанцій ecowitt.net
@@ -84,8 +84,8 @@ READ_ONLY_COMMANDS = {
     "CWD", "PWD", "MLSD", "LIST", "RETR", "NOOP", "QUIT",
 }
 # єдині папки сервера, куди програма може класти файли, і єдині назви цих файлів: {вид роботи: (папка, назва)}
-UPLOADS = {"fresh": ("/Project/LAY-Out", "LAY-Out"),
-           "picked": ("/Project/TURN-Out", "TURN-Out")}
+UPLOADS = {"fresh": ("/UAGEO QC/002_Skorobagatkivska_3D/03_Quantum®/03_LAY-Out", "LAY-Out"),
+           "picked": ("/UAGEO QC/002_Skorobagatkivska_3D/03_Quantum®/04_TURN-Out", "TURN-Out")}
 UPLOADED_FILE = BASE / "uploaded.json"   # що програма вже поклала на сервер; чужих файлів вона не замінює
 MAX_DEPTH = 20
 RETRY_PAUSES = (2, 5, 15, 30)            # секунди перед повторними спробами після обриву зв'язку
