@@ -16,7 +16,7 @@ from collections import Counter, defaultdict, namedtuple
 from xml.etree import ElementTree
 
 import maps
-from maps import BLACK, SIZE, WHITE, Style
+from maps import BLACK, REPORT as SIZE, WHITE, Style
 
 FOLDER = "00_Potravy"            # в 04_Maps
 # ПЗ, які дозволено попри статус ділянки: таблиця в тій самій папці, окремо від файлу статусів,
@@ -279,12 +279,12 @@ def permit_map(statuses, planned, live, dropped, laid, shots, allowed, maps_fold
     contour = {"01_Contour": zones.get("01_Contour", [])}
     west, north, step = frame = maps.view(
         [p[:2] for p in (*live.values(), *dropped.values())]
-        + [p for rings in contour["01_Contour"] for p in rings[0]])
+        + [p for rings in contour["01_Contour"] for p in rings[0]], SIZE)
 
     def place(p):
         return (p[0] - west) / step, (north - p[1]) / step
 
-    image = maps.background(maps.basemap(maps_folder), *frame)
+    image = maps.background(maps.basemap(maps_folder), *frame, SIZE)
     # у межах зон ділянки не зафарбовано, щоб зона мала той самий колір, що на інших картах
     outside = ImageChops.invert(area_mask(
         image.size, [p for name in ("03_Buffer", "02_Protected") for p in zones.get(name, ())], place))
@@ -337,11 +337,12 @@ def with_legend(image, points, counts, ready, closed, recorded, zones):
     """Додає під карту таблицю статусів ліворуч і умовні знаки праворуч."""
     from PIL import Image, ImageDraw
     face, bold, small = maps.font(38), maps.font(38, bold=True), maps.font(32)
-    row, side = 56, 2250
+    side, height = 2250, maps.LEGEND
     rows = [("Усього", "Total", None),
             *((name, c.english, c.color) for name, c in CATEGORIES.items()),
             ("Немає статусу", "No status", None)]
-    height = 48 + row * (len(rows) + 1) + 40
+    row = min(56, (height - 88) // (len(rows) + 1))
+    gap = (height - 40 - row * (len(rows) + 1)) // 2
     whole = Image.new("RGB", (SIZE[0], SIZE[1] + height), WHITE)
     whole.paste(image, (0, 0))
     draw = ImageDraw.Draw(whole)
@@ -355,7 +356,7 @@ def with_legend(image, points, counts, ready, closed, recorded, zones):
     def write(x, y, text, font, color=BLACK):
         draw.text((x, y), text, font=font, fill=color, anchor="lm")
 
-    top, gray = SIZE[1] + 24 + row // 2 + 40, (90, 90, 90)
+    top, gray = SIZE[1] + gap + row // 2 + 40, (90, 90, 90)
     columns = ((("R",), points, counts, "ПП", "Receivers", 850),
                (("R",), None, ready, "Розмотано ПП", "Laid out", 1145),
                (("E",), points, counts, "ПЗ вибухові", "Explosive", 1412),

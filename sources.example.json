@@ -49,5 +49,24 @@
     "remote_dir": "/Project/Drilling",
     "local_dir": "../02_Field_Data/04_Drilling",
     "check": "drilling"
+  },
+  {
+    "name": "Quantum: втрачене обладнання",
+    "remote_dir": "/Project/Missing",
+    "local_dir": "../02_Field_Data/06_Equipment",
+    "check": "equipment"
+  },
+  {
+    "name": "Quantum: добові звіти",
+    "remote_dir": "/Project/Reports",
+    "local_dir": "../08_Quantum/00_Reports",
+    "check": "recording",
+    "upload_since": "2026-12-25"
+  },
+  {
+    "name": "Фото для дейліка",
+    "remote_dir": "/Project/Photo",
+    "local_dir": "../02_Field_Data/07_Photo",
+    "check": "photos"
   }
 ]

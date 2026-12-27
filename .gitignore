@@ -1,6 +1,11 @@
-# справжні налаштування: сервер, логін, пароль, шляхи
+# справжні налаштування: сервер, логін, пароль, ключі, шляхи
 config.json
 sources.json
+server_lists.json
+uploaded.json
+license.py
+hostid.py
+*.xlsx
 
 __pycache__/
 *.pyc

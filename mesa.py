@@ -21,7 +21,7 @@ class MesaError(Exception):
 
 
 def split(number):
-    """51181334 -> лінія 5118, пікет 1334."""
+    """10012002 -> лінія 1001, пікет 2002."""
     return divmod(number, 10000)
 
 

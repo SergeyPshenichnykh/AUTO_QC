@@ -2,9 +2,9 @@
 """AUTO_QC: копіювання польових даних з FTPS-сервера на ПК за вказану дату,
 за діапазон дат або за всі дати, за які є дані.
 
-Сервер використовується ЛИШЕ ДЛЯ ЧИТАННЯ: програма фізично не може надіслати
-команду, якої немає в READ_ONLY_COMMANDS (запис, видалення, перейменування,
-створення папок туди не входять). Усі зміни робляться лише на ПК.
+Сервер використовується для читання: програма фізично не може надіслати команду,
+якої немає в READ_ONLY_COMMANDS (видалення, перейменування, створення папок туди не
+входять). Єдиний виняток - запис власних файлів розмотки й підмотки у дві папки з UPLOADS.
 
 Дані шукаються у двох папках сервера: remote_dir і mirror_dir із sources.json;
 якщо файл є в обох, на ПК іде новіший.
@@ -37,11 +37,16 @@ from xml.etree import ElementTree
 import alternates
 import daily
 import drilling
+import ecowitt
+import equipment
 import filters
+import form
+import layout
 import maps
 import mesa
 import nodes
 import pairs
+import pdf
 import receivers
 import remarks
 import permits
@@ -55,7 +60,7 @@ SOURCES_FILE = BASE / "sources.json"     # які папки сервера ку
 LISTS_FILE = BASE / "server_lists.json"  # що було в папках сервера минулого разу; можна стерти
 REPORTS = BASE / "Logs"                    # звіти про роботу програми, по папці на дату
 MAPS = BASE.parent / "04_Maps"            # підкладка і карти, по папці на дату
-PHOTOS = BASE.parent / "06_Photo_for_Daily_Report"  # 2-4 фото для дейліка, папка РРРРММДД
+PHOTOS = BASE.parent / "06_Photo_for_Daily_Report"  # запасні 2-4 фото для дейліка, папка РРРРММДД
 TOOL = BASE.parent / "tool"               # файл метеостанцій
 TRASH = BASE / "Temp_Deleted"            # замінені файли, по папці на день перенесення
 LATEST_NAME = "_ЯКА_КОПІЯ_ОСТАННЯ.txt"   # у папці дня поруч з копіями проєкту MESA
@@ -71,12 +76,17 @@ DEFAULTS = {
     "user": "user",
     "tls_mode": "auto",          # auto / explicit / implicit
     "cert_sha256": "",           # заповнюється, якщо ви підтвердили сертифікат
+    **ecowitt.DEFAULTS,          # ключі й перелік метеостанцій ecowitt.net
 }
 
 READ_ONLY_COMMANDS = {
     "USER", "PASS", "AUTH", "PBSZ", "PROT", "TYPE", "PASV", "EPSV",
     "CWD", "PWD", "MLSD", "LIST", "RETR", "NOOP", "QUIT",
 }
+# єдині папки сервера, куди програма може класти файли, і єдині назви цих файлів: {вид роботи: (папка, назва)}
+UPLOADS = {"fresh": ("/Project/LAY-Out", "LAY-Out"),
+           "picked": ("/Project/TURN-Out", "TURN-Out")}
+UPLOADED_FILE = BASE / "uploaded.json"   # що програма вже поклала на сервер; чужих файлів вона не замінює
 MAX_DEPTH = 20
 RETRY_PAUSES = (2, 5, 15, 30)            # секунди перед повторними спробами після обриву зв'язку
 NETWORK_ERRORS = (OSError, EOFError, ftplib.Error)
@@ -158,8 +168,15 @@ def store_password(cfg, password):
 
 # ---------------------------------------------------------------- FTPS
 
+def may_upload(path):
+    """Чи можна класти на сервер файл path: лише таблиці й карти програми у двох папках з UPLOADS."""
+    folder, _, name = path.rpartition("/")
+    return any(folder == wire_path(place) and re.fullmatch(rf"{re.escape(stem)}_\d{{8}}\.(xlsx|jpg)", name)
+               for place, stem in UPLOADS.values())
+
+
 class ReadOnlyFTPS(ftplib.FTP_TLS):
-    """FTPS-клієнт, який пропускає лише команди читання."""
+    """FTPS-клієнт, який пропускає лише команди читання і запис файлів, дозволених у may_upload."""
 
     def __init__(self, implicit, context, pin):
         # latin-1 передає байти імен без змін; для показу їх декодує show()
@@ -168,9 +185,10 @@ class ReadOnlyFTPS(ftplib.FTP_TLS):
         self.pin = pin
 
     def putcmd(self, line):
-        command = line.split(" ", 1)[0].upper()
-        if command not in READ_ONLY_COMMANDS:
-            raise PermissionError(f"Команду {command} заборонено: лише читання")
+        command, _, path = line.partition(" ")
+        command = command.upper()
+        if command not in READ_ONLY_COMMANDS and not (command == "STOR" and may_upload(path)):
+            raise PermissionError(f"Команду {command} заборонено")
         super().putcmd(line)
 
     def connect(self, host, port):
@@ -207,6 +225,16 @@ class ReadOnlyFTPS(ftplib.FTP_TLS):
         with self.transfercmd(cmd) as conn:
             while chunk := conn.recv(262144):
                 sink(chunk)
+        self.voidresp()
+
+    def write(self, path, content):
+        """Кладе байти content у файл path на сервері."""
+        with self.transfercmd("STOR " + path) as conn:
+            conn.sendall(content)
+            try:
+                conn.unwrap()                # без цього деякі сервери вважають файл обірваним
+            except OSError:
+                pass
         self.voidresp()
 
 
@@ -467,6 +495,50 @@ class Server:
         if item["modified"]:
             stamp = item["modified"].timestamp()
             os.utime(target, (stamp, stamp))
+
+    def upload(self, folder, file):
+        """Кладе файл з ПК у папку сервера folder (див. UPLOADS). Повертає, що зроблено.
+
+        Файл з такою назвою замінюється, лише якщо його поклала програма і відтоді ніхто не змінив.
+        """
+        root = wire_path(folder)
+        path, content = f"{root}/{file.name}", file.read_bytes()
+        if not may_upload(path):
+            raise PermissionError(f"Класти {show(path)} на сервер заборонено")
+
+        def size():
+            return next((entry[2] for entry in self.list_dir(root) if entry[:2] == ("file", file.name)), None)
+        try:
+            memory = json.loads(UPLOADED_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            memory = {}
+        there, known, mark = size(), memory.get(path), hashlib.sha256(content).hexdigest()
+
+        def remember(entry):
+            memory[path] = entry
+            fresh = UPLOADED_FILE.with_name(UPLOADED_FILE.name + ".new")
+            fresh.write_text(json.dumps(memory, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(fresh, UPLOADED_FILE)
+        if there is not None:
+            if not known and there == len(content):
+                return "вже на сервері, розмір той самий"    # цей день уже обробили на іншому ПК
+            if not known:
+                raise UserError("на сервері вже є файл з такою назвою, його клала не ця програма, тому не замінено")
+            if known["size"] not in (None, there):
+                raise UserError("файл на сервері хтось змінив після програми, тому не замінено")
+            if known == {"size": there, "sha256": mark}:
+                return "вже на сервері"
+        # size None: запис почато, недокладений файл після обриву зв'язку можна замінити
+        remember({"size": None, "sha256": mark})
+        try:
+            self.retry(lambda: self.ftp.write(path, content))
+        except ftplib.error_perm:
+            remember(known)                  # сервер відмовив, файл не змінено
+            raise
+        if (got := size()) != len(content):
+            raise EOFError(f"на сервері {got} байт замість {len(content)}")
+        remember({"size": len(content), "sha256": mark})
+        return "замінено на сервері" if there is not None else "покладено на сервер"
 
 
 # ---------------------------------------------------------------- розбір списків
@@ -1457,6 +1529,8 @@ def check_nodes(results, day, stamp):
     spread = placed and live and node_spread(crew, results, placed, live, day)
     crew["ready"] = spread.shots if spread else None     # для карти відпрацювання
     crew["laid"] = {n.point for n in placed} if placed else None     # для карти потрав
+    crew["staked"] = staked                  # для карт і таблиці розмотки за добу
+    crew["placed"] = placed or None          # для звірки втраченого обладнання
     if spread and not spread.shots:
         exc = "жодного ПЗ ще не можна відпрацювати: ноди не покривають розстановку"
         say(f"  активну розстановку не визначено: {exc}")
@@ -1465,7 +1539,10 @@ def check_nodes(results, day, stamp):
     placing = {n.point for group, _, items in found.classes if group == nodes.PLACING
                for n, _ in items or ()}
     if placed:
-        crew["classes"] = ((nodes.spread_lines(spread, placed, placing, limits["active_cover"])
+        if spread:
+            crew["spread"] = nodes.spread_counts(spread, placed, placing)     # для дейліка
+            crew["active"] = [(live[n].x, live[n].y) for n in spread.points]  # для графіків погоди
+        crew["classes"] = ((nodes.spread_lines(spread, crew["spread"], limits["active_cover"])
                             if spread else []) + nodes.class_lines(found))
         crew["errors"] = nodes.error_book(found, staked, spread)
     active = spread and spread.points
@@ -1507,6 +1584,7 @@ def layout_map(crew, placed, live, dropped, staked, active, day, stamp):
         else:
             work, notes = nodes.day_work(placed, before, day)
             crew["work"] = work              # для дейліка
+            crew["before"] = before          # які ноди зібрали за добу
         stations, reason = maps.read_stations(TOOL)
         if not stations:
             crew["critical"].append((1, f"карта розстановки обладнання без метеостанцій: {reason}"))
@@ -1514,6 +1592,155 @@ def layout_map(crew, placed, live, dropped, staked, active, day, stamp):
                                stations, MAPS, day, target) + notes
     save_node_map(crew, "розстановки обладнання", "Layout_Progress", draw, placed, live, dropped,
                   day, stamp)
+
+
+def day_layout(server, results, day, stamp):
+    """Розмотка й підмотка за добу для Quantum: таблиця і карта кожної на ПК та на сервері, див. UPLOADS.
+
+    Роботу за добу вже порахувала layout_map, ті самі числа йдуть у дейлік. Потім звірка
+    з добовим звітом Quantum.
+    """
+    crew = next((r for r in results if r["source"]["check"] == "recording"), None)
+    quantum = next((r for r in results if r["source"]["check"] == "nodes"), {})
+    if not crew:
+        return
+    say("\nРОЗМОТКА Й ПІДМОТКА ЗА ДОБУ")
+    if quantum.get("work") is None:          # чому, вже є в критичних помилках
+        reason = f"немає придатних NodeStatus за {day:%d.%m.%Y} і за вчора"
+        say(f"  ПОМИЛКА, не зроблено: {reason}")
+        not_checked(crew, f"розмотку й підмотку за добу не пораховано: {reason}")
+        return
+    control = next((r["control"] for r in results if r["source"]["sps"]), {})
+    live, dropped = (control[k][0] if k in control else None for k in ("живі", "випавші"))
+    placed, staked, work = quantum["placed"], quantum["staked"], quantum["work"]
+    home, ready = crew["source"]["out"].parent, []
+
+    def make(kind, suffix, what, write):
+        folder, stem = UPLOADS[kind]
+        target = home / folder.rpartition("/")[2] / f"{stem}_{day:%Y%m%d}{suffix}"
+        fresh = target.with_name(f"{target.name}.part_{stamp}")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            for note in write(fresh) or ():
+                say(f"  {note}")
+            replace_file(fresh, target, stamp)
+            say(f"  {what}: {len(work[kind])}. {target}")
+            ready.append((folder, target))
+        except (OSError, ValueError, KeyError, maps.MapError, mesa.MesaError) as exc:
+            say(f"  ПОМИЛКА, {what.lower()}: не зроблено: {exc}")
+            crew["critical"].append((1, f"{what.lower()}: не зроблено: {exc}"))
+        finally:
+            fresh.unlink(missing_ok=True)
+
+    def draw(kind, view):
+        def write(target):
+            if live is None or dropped is None:
+                raise maps.MapError("немає списків живих і випавших ПП від QC")
+            return maps.daily_map(view, set(work[kind]), live, dropped, staked, MAPS, day, target)
+        return write
+    for kind, view, crowd in (("fresh", "LAY", placed), ("picked", "TURN", quantum["before"])):
+        name = layout.WORKS[kind][0]
+        make(kind, ".xlsx", f"{name}, таблиця",
+             lambda target: xlsx.write(target, layout.table(kind, crowd, work[kind], staked, live)))
+        make(kind, ".jpg", f"{name}, карта", draw(kind, view))
+    upload_layout(server, crew, ready, day)
+    compare_layout(crew, quantum, work, day)
+
+
+def upload_layout(server, crew, ready, day):
+    """Кладе готові файли на сервер, якщо це ввімкнено в sources.json (upload_since)."""
+    since = crew["source"]["upload_since"]
+    if not since or day < since:
+        say("  на сервер не кладу: " + (f"лише дати з {since:%d.%m.%Y}" if since else
+                                         "у sources.json немає upload_since"))
+        return
+    for folder, file in ready:
+        try:
+            say(f"  {file.name}: {server.upload(folder, file)}, {folder.rpartition('/')[2]}")
+        except (UserError, *NETWORK_ERRORS) as exc:
+            text = f"{file.name} не покладено на сервер: {show(str(exc))}"
+            say(f"  ПОМИЛКА, {text}")
+            crew["critical"].append((1, text))
+
+
+def compare_layout(crew, quantum, work, day):
+    """Звіряє добову роботу за NodeStatus з добовим звітом Quantum; зауваження йдуть у файл для Quantum."""
+    say("  Звірка з добовим звітом Quantum")
+    try:
+        path, dated = cumulative_file(crew["source"]["out"] / day.isoformat(), day, layout.is_report)
+        report = layout.read(path, day) if path and dated >= day else None
+    except Exception as exc:                 # пошкоджений чи незнайомий файл не зупиняє решту
+        say(f"    ПОМИЛКА, звіт не прочитано: {type(exc).__name__}: {exc}")
+        not_checked(crew, f"добовий звіт Quantum не прочитано ({type(exc).__name__}: {exc})", 1)
+        return
+    if report is None:
+        text = f"добову роботу не звірено: немає звіту Quantum за {day:%d.%m.%Y}"
+        say(f"    {text}")
+        if text not in crew["skipped"]:
+            crew["skipped"].append(text)
+        return
+    found, lines = layout.compare(work, report, day)
+    say(f"    {path.name}")
+    for line in lines:
+        say(f"    {line}")
+    quantum["remarks"] += found.notes
+    quantum["table"] += found.table
+    quantum["skipped"] += found.skipped
+    crew["info"] += lines
+    crew["done"] = True
+
+
+def check_equipment(results, day, stamp):
+    """Перелік втрат від Quantum: звірка і карта 04_Maps\\<дата>\\Lost_Equipment_<дата>.jpg."""
+    crew = next((r for r in results if r["source"]["check"] == "equipment"), None)
+    if not crew:
+        return
+    say("\nПЕРЕЛІК ВТРАЧЕНОГО ОБЛАДНАННЯ")
+    try:
+        path, dated = cumulative_file(crew["source"]["out"] / day.isoformat(), day, equipment.is_list)
+        if not path:
+            say(f"  не перевірено, карти немає: немає переліку за {day:%d.%m.%Y}")
+            not_checked(crew, f"втрачене обладнання: немає переліку за {day:%d.%m.%Y}")
+            return
+        items, bad, apart = equipment.read(path)
+    except Exception as exc:                 # пошкоджений чи незнайомий файл не зупиняє решту
+        say(f"  ПОМИЛКА: перелік не прочитано: {type(exc).__name__}: {exc}")
+        not_checked(crew, f"перелік втрат не прочитано ({type(exc).__name__}: {exc})", 1)
+        return
+    say(f"  Файл: {path.name}, записів: {len(items)}")
+    quantum = next((r for r in results if r["source"]["check"] == "nodes"), None)
+    target = quantum if quantum and quantum.get("placed") else crew     # зауваження йдуть у файл для Quantum
+    if bad:
+        target["remarks"].append(f"{path.name}: не зрозуміло ПП або дату, не враховано: {'; '.join(bad)}")
+    if apart:
+        crew["info"].append(f"{path.name}, аркуш Lost: записів {apart}, номерів ПП там немає, на карту не внесено")
+    if dated < day:
+        crew["remarks"].append(f"переліку втрат за {day:%d.%m.%Y} немає, взято за {dated:%d.%m.%Y}: "
+                               "втрат за добу може бракувати, у дейлік їх не внесено")
+    project = next((r for r in results if r["source"]["sps"]), None)
+    control = project["control"] if project else {}
+    live, dropped = (control[k][0] if k in control else None for k in ("живі", "випавші"))
+    if live is None or dropped is None:
+        say("  ПОМИЛКА, не перевірено: немає списків живих і випавших ПП від QC")
+        not_checked(crew, "втрачене обладнання: немає списків живих і випавших ПП від QC", 1)
+        return
+    before, no_before = None, "немає папки Quantum"
+    if quantum:
+        yesterday = day - dt.timedelta(days=1)
+        before, no_before = nodes.yesterday_nodes(quantum["source"]["out"] / yesterday.isoformat(), yesterday)
+    found = equipment.check(items, day, quantum and quantum.get("placed"), before, no_before,
+                            live.keys() | dropped.keys())
+    target["remarks"] += found.notes
+    target["table"] += found.table
+    target["skipped"] += found.skipped
+    say(f"  зауважень: {len(found.notes)}")
+    if dated >= day:
+        crew["losses"] = equipment.by_days(items, day)      # для дейліка
+    crew["done"] = True
+
+    def draw(target):
+        return maps.lost_map(equipment.on_day(items, day), live, dropped, None, MAPS, day, target)
+    save_map(crew, "втраченого обладнання", "Lost_Equipment", draw, live, dropped, day, stamp)
 
 
 def save_node_map(crew, what, name, draw, placed, live, dropped, day, stamp):
@@ -1573,7 +1800,7 @@ def check_station(results, day, stamp):
                if project and project["whole"] else None)
     crew["critical"] += [(1, text) for text in record.errors]
     crew["info"] += record.notes
-    crew["today"] = today                    # для дейліка
+    crew["history"] = record.shots           # для дейліка
     crew["done"] = today is not None
     if today is not None and not today and not record.errors:
         crew["info"].append("рапорту Observer за цей день немає або в ньому немає робочих записів, "
@@ -1588,15 +1815,17 @@ def check_station(results, day, stamp):
         crew["skipped"].append(f"проєктні ПЗ і готові до відпрацювання: немає проєкту MESA за {day:%d.%m.%Y}")
     elif ready is None:
         crew["skipped"].append("готові до відпрацювання ПЗ: немає активної розстановки за цей день")
+    else:                                    # для дейліка, те саме число, що на карті
+        crew["open"] = len(planned.keys() & set(ready) - crew["shots"])
 
     def draw(target):
         return maps.recording_map(before, today, planned, ready, live, dropped, MAPS, day, target)
     save_map(crew, "прогресу відпрацювання", "Recording_Progress", draw, live, dropped, day, stamp)
 
 
-def drilling_file(folder, day):
-    """(файл буріння в папці дня, його дата) або (None, None): за цей день, інакше найближчий."""
-    paths = [p for p in folder.rglob("*") if p.is_file() and drilling.is_report(p.name)]
+def cumulative_file(folder, day, fits):
+    """(накопичувальний файл у папці дня, його дата) або (None, None): за цей день, інакше найближчий."""
+    paths = [p for p in folder.rglob("*") if p.is_file() and fits(p.name)]
     items = [{"path": "/" + p.relative_to(folder).as_posix().encode("utf-8").decode("latin-1"), "file": p,
               "modified": dt.datetime.fromtimestamp(p.stat().st_mtime, dt.timezone.utc)} for p in paths]
     days = named_days(items, "")
@@ -1640,7 +1869,7 @@ def check_drilling(results, day, stamp):
         return
     say("\nПЕРЕВІРКА БУРІННЯ")
     try:
-        path, dated = drilling_file(crew["source"]["out"] / day.isoformat(), day)
+        path, dated = cumulative_file(crew["source"]["out"] / day.isoformat(), day, drilling.is_report)
         if not path:
             say(f"  ПОМИЛКА, карту не побудовано: немає файлу буріння за {day:%d.%m.%Y}")
             not_checked(crew, f"карту буріння не побудовано: немає файлу буріння за {day:%d.%m.%Y}")
@@ -1733,8 +1962,71 @@ def permit_map(results, day, stamp):
                                      "на карті потрав можуть бути неповні"))
 
 
-def daily_report(results, day, stamp):
-    """Щоденний звіт: дані дня у вкладці «Заповнювати», карти, фото і графіки."""
+def day_photos(server, source, day, stamp, rows):
+    """Фото для дейліка за дату: [файли на ПК] з папки сервера, інакше запасна папка на ПК.
+
+    Дата береться з назви папки чи файлу, а якщо там дат немає, то з часу зміни на сервері.
+    """
+    spare = PHOTOS / f"{day:%Y%m%d}"
+    if not source:
+        return spare
+    say("\nФОТО ДЛЯ ДЕЙЛІКА")
+    folder, problems, files = source["out"] / day.isoformat(), [], []
+    try:
+        files, problems = source_files(server, source, [day])
+    except (UserError, *NETWORK_ERRORS) as exc:
+        problems = [(source["root"], show(str(exc)))]
+    wanted, dated, chosen, undated, foreign = date_matcher(day), any_date(day), [], [], []
+    for item in files:
+        name = date_name(source["root"], item["path"])
+        if wanted(name):
+            item["why"] = "дата в назві"
+        elif modified_on(item, day) and not dated.search(name):
+            item["why"] = "час зміни на сервері"
+        else:
+            continue
+        if extension(item["path"]) not in form.PICTURES:
+            if extension(item["path"]) not in (".db", ".ini"):   # службові файли Windows
+                foreign.append(show(name))
+        else:
+            (chosen if item["why"] == "дата в назві" else undated).append(item)
+    if undated and not chosen:
+        chosen = undated
+        say(f"  УВАГА, у назвах фото немає дати, взято завантажені {day:%d.%m.%Y}: перевірте, чи це фото за цей день")
+    if foreign:
+        say(f"  УВАГА, не фото jpg чи png, пропущено: {'; '.join(foreign[:5])}"
+            + (f" та ще {len(foreign) - 5}" if foreign[5:] else ""))
+    chosen.sort(key=lambda item: form.photo_order(show(item["path"])))
+    if chosen[form.PHOTO_LIMIT:]:
+        say(f"  УВАГА, на сервері {len(chosen)} фото, беру перші {form.PHOTO_LIMIT} за назвою")
+        chosen = chosen[:form.PHOTO_LIMIT]
+    for path, reason in problems[:3]:
+        say(f"  УВАГА, не прочитано {show(path)}: {show(reason)}")
+    ready = []
+    if chosen:
+        result = {"source": source, "chosen": chosen, "problems": problems, "info": [], "critical": []}
+        try:
+            copy_files(server, result, day, stamp, rows)
+        except OSError as exc:
+            say(f"  УВАГА, фото не скопійовано: {exc}")
+        for text in result["info"]:
+            say(f"  {text}")
+        ready = [p for item in chosen
+                 if (p := local_path(folder, relative_to(source["root"], item["path"]))).is_file()]
+    elif problems and folder.is_dir():          # сервер не прочитано: беремо скопійоване раніше
+        ready = sorted((p for p in folder.rglob("*") if p.suffix.lower() in form.PICTURES),
+                       key=lambda p: form.photo_order(p.relative_to(folder).as_posix()))
+    if ready:
+        return ready
+    say(f"  фото за {day:%d.%m.%Y} із сервера не отримано, дивлюся запасну папку {spare}")
+    return spare
+
+
+def daily_report(results, day, stamp, photos):
+    """Щоденний звіт: дані дня у вкладці «Заповнювати», карти, фото і графіки.
+
+    photos: папка з фото дня або список файлів.
+    """
     crew = next((r for r in results
                  if r["source"]["check"] == "topo" and (r["chosen"] or r.get("local"))), None)
     if not crew:
@@ -1745,10 +2037,25 @@ def daily_report(results, day, stamp):
         holes = next((r.get("drilled") for r in results if r["source"]["check"] == "drilling"), None)
         nodes_crew, shots_crew = (next((r for r in results if r["source"]["check"] == kind), {})
                                   for kind in ("nodes", "station"))
-        field = {"maps": MAPS / day.isoformat(), "photos": PHOTOS / f"{day:%Y%m%d}",
-                 "work": nodes_crew.get("work"), "shots": shots_crew.get("today"),
+        project = next((r for r in results if r["source"]["sps"]), {})
+        live = project.get("control", {}).get("живі", (None,))[0]
+        planned = {"BE4": live and len(live)}
+        if project.get("whole"):                # проєктні ПП і ПЗ, ті самі, що на картах
+            groups = [maps.group_of("SPs", p.code) for p in project["whole"]["S"] if p.active]
+            planned |= {"BK2": len(groups) - groups.count("E"), "BJ2": groups.count("E")}
+        field = {"config": load_config(), "maps": MAPS / day.isoformat(), "photos": photos,
+                 "work": nodes_crew.get("work"), "history": shots_crew.get("history"),
+                 "planned": planned, "dropped": project.get("control", {}).get("випавші", ({},))[0],
+                 "spread": nodes_crew.get("spread"), "active": nodes_crew.get("active"),
+                 "contour": maps.read_zones(MAPS / "00_Zones")[0].get("01_Contour"), "open": shots_crew.get("open"),
+                 "finished": shots_crew.get("shots"),
+                 "losses": next((r.get("losses") for r in results if r["source"]["check"] == "equipment"), None),
                  "meteo": shots_crew and shots_crew["source"]["out"] / day.isoformat()}
-        for note in daily.fill(crew["source"]["out"] / day.isoformat(), day, stamp, set_aside, holes, field)[1]:
+        book, notes = daily.fill(crew["source"]["out"] / day.isoformat(), day, stamp, set_aside, holes, field)
+        for note in notes:
+            say(f"  {note}")
+        print("  роблю PDF...")
+        for note in pdf.update(book, set_aside, stamp):
             say(f"  {note}")
     except PermissionError as exc:
         say(f"  ПОМИЛКА, дейлік не оновлено: немає доступу до {exc.filename}. "
@@ -1886,8 +2193,11 @@ def load_sources():
             "topo_copy": ((BASE / item["topo_copy_dir"]).resolve()
                           if item.get("topo_copy_dir") else None),
             "check": item.get("check", ""),      # "topo": файли топозагону, "nodes": NodeStatus, "station": Observer,
-                                                 # "drilling": файл бурового загону
+                                                 # "drilling": файл бурового загону, "equipment": перелік втрат,
+                                                 # "recording": добові звіти Quantum, "photos": фото для дейліка
             "limits": {**LIMITS, **item.get("limits", {})},
+            # з якої дати класти на сервер файли розмотки й підмотки, РРРР-ММ-ДД; немає - не класти
+            "upload_since": dt.date.fromisoformat(item["upload_since"]) if item.get("upload_since") else None,
             # друга папка сервера з тими самими даними
             "mirror": wire_path(item["mirror_dir"]) if item.get("mirror_dir") else None,
         } for item in items]
@@ -1898,7 +2208,15 @@ def load_sources():
 
 
 NAMES = pairs.Names(show, MONTHS)
-NEAREST = "накопичувальний файл за"      # чому взято файл буріння з іншою датою
+NEAREST = "накопичувальний файл за"      # чому взято файл з іншою датою
+# перевірка джерела: чи це її накопичувальний файл; окремого файла за кожен день немає
+CUMULATIVE = {"drilling": drilling.is_report, "equipment": equipment.is_list, "recording": layout.is_report}
+
+
+def photo_source(sources):
+    """(папка з фото для дейліка або None, решта джерел): фото не дані, їх відсутність не помилка."""
+    return (next((s for s in sources if s["check"] == "photos"), None),
+            [s for s in sources if s["check"] != "photos"])
 
 
 def local_files(source, day):
@@ -2033,8 +2351,8 @@ def scan(server, source, day):
             item["why"] = "час зміни на сервері"
             found["by_time"] += 1
         found["chosen"].append(item)
-    if source["check"] == "drilling" and not found["chosen"]:
-        found["chosen"] = nearest_drilling(files, root, day)
+    if source["check"] in CUMULATIVE and not found["chosen"]:
+        found["chosen"] = nearest_file(files, root, day, CUMULATIVE[source["check"]])
     if found["problems"] and not found["chosen"]:
         found["local"] = local_files(source, day)
     if not found["chosen"] and not found["local"]:
@@ -2058,12 +2376,12 @@ def scan(server, source, day):
     return found
 
 
-def nearest_drilling(files, root, day):
-    """Файли буріння за найближчу дату: спершу пізнішу, потім попередню.
+def nearest_file(files, root, day, fits):
+    """Накопичувальні файли за найближчу дату: спершу пізнішу, потім попередню.
 
     Файл накопичувальний, тож у пізнішому є й цей день; окремого файла за кожен день немає.
     """
-    days = named_days([f for f in files if drilling.is_report(show(f["path"]))], root)
+    days = named_days([f for f in files if fits(show(f["path"]))], root)
     if not days:
         return []
     near = min(days, key=lambda d: (d < day, abs(d - day)))
@@ -2452,6 +2770,7 @@ def process_day(server, sources, day):
     save_report(report, [])
     LOG.clear()
     results, place, rows, failed = [], 0, [], 0
+    pictures, sources = photo_source(sources)
     try:
         for source in sources:
             results.append(scan(server, source, day))
@@ -2504,11 +2823,13 @@ def process_day(server, sources, day):
                     not_checked(r, f"файли на ПК не прочитано ({exc})", 1)
         check_topo(results, day, stamp)
         check_nodes(results, day, stamp)
+        day_layout(server, results, day, stamp)
+        check_equipment(results, day, stamp)
         check_station(results, day, stamp)
         check_drilling(results, day, stamp)
         survey_map(results, day, stamp)
         permit_map(results, day, stamp)
-        daily_report(results, day, stamp)
+        daily_report(results, day, stamp, day_photos(server, pictures, day, stamp, rows))
         crew_letters(results, day, stamp)
         if ready:
             say(f"\nЗавершено о {dt.datetime.now():%H:%M}. "
@@ -2776,11 +3097,23 @@ def run_days(server, sources, limits):
     """Запуск за діапазон (limits) або за всі дати (None); True, якщо щось оброблено."""
     server.keep_lists, server.lists = True, {}
     try:
-        if chosen := choose_days(server, sources, limits):
+        if chosen := choose_days(server, photo_source(sources)[1], limits):
             process_days(server, sources, *chosen)
         return bool(chosen)
     finally:
         server.keep_lists, server.lists = False, {}
+
+
+def refresh_pdf(words):
+    """«pdf» або «pdf 24.12.2026»: PDF дейліка наново після ручних правок в Excel. Сервер не потрібен."""
+    day = parse_date(words[1]) if words[1:] else None
+    if words[1:] and not day:
+        print("Не розпізнав дату. Приклад: pdf 24.12.2026")
+        return 1
+    print("\nPDF ДЕЙЛІКА")
+    lines = pdf.refresh(daily.OUT, set_aside, day)
+    show_lines("\n".join(f"  {line}" for line in lines))
+    return int(any(line.startswith("ПОМИЛКА") for line in lines))
 
 
 def main():
@@ -2788,7 +3121,9 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")
     COLORS = colors_on()
-    print("AUTO_QC: дані з FTP (лише читання)\n")
+    if [word.lower() for word in sys.argv[1:2]] == ["pdf"]:
+        return refresh_pdf(sys.argv[1:])
+    print("AUTO_QC: дані з FTP. На сервер програма кладе лише свої файли розмотки й підмотки\n")
     server = None
     try:
         cfg = load_config()
@@ -2807,17 +3142,21 @@ def main():
         worked = False                       # чи вже щось оброблено
         while True:
             if worked:                       # тут звичний Enter не має запустити все спочатку
-                answer = input("\nГотово. Наступна дата, діапазон або «всі», Enter = вихід: ").strip()
+                answer = input("\nГотово. Наступна дата, діапазон, «всі» або «pdf», Enter = вихід: ").strip()
             else:
                 print("\nЩо обробити:\n"
                       "  Enter                      усі дати, за які є дані\n"
                       "  01.12.2026 - 24.12.2026    діапазон дат\n"
                       "  24.12.2026                 одна дата\n"
+                      "  pdf                        оновити PDF дейліка після ручних правок в Excel\n"
                       "  в                          вихід")
                 answer = input("Ваш вибір: ").strip() or ALL_DATES[0]
             if not answer or answer.lower() in EXIT:
                 return 0
-            if day := parse_date(answer):
+            if answer.lower().split()[0] == "pdf":
+                refresh_pdf(answer.split())
+                worked = True
+            elif day := parse_date(answer):
                 process_day(server, sources, day)
                 worked = True
             elif limits := parse_range(answer):

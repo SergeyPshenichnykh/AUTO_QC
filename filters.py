@@ -16,9 +16,9 @@ import receivers
 
 EMPTY = alternates.NOTHING
 BAD, WORST = 3, max(receivers.STATES)     # від цього коду нода потребує уваги
-# значення вписали в проєкт не ми; пояснення знайдено порівнянням з причинами в Bias
-R_OUT = {1: "звичайні живі ПП", 2: "випавші ПП", 3: "вода *", 4: "промислові об'єкти й залізниця *",
-         5: "приватний сектор *"}
+# коди в проєкт вносять при веденні MESA, програма їх лише переносить; значення з таблиці QC за 25.12.2026
+R_OUT = {1: "проєктні живі ПП", 2: "випавші за погодженим проєктом", 3: "глибока вода",
+         4: "промислові об'єкти й залізниця", 5: "приватний сектор", 6: "сезонне затоплення"}
 STYLE = """
 @page{size:A4;margin:10mm}
 body{font:12px/1.35 Arial,sans-serif;color:#1a1a1a;background:#fff;max-width:760px;margin:16px auto;padding:0 12px}
@@ -110,7 +110,7 @@ def page(project, day):
         found = sorted(set(values["r_out"]) - {EMPTY})
         out.append(table(head, [line("r_out", v, v, R_OUT.get(v, "<b>значення невідоме</b>, уточніть у тих, "
                                                               "хто його вніс")) for v in found]))
-        notes = ["* За збігом із причинами в Bias."] if set(found) & {3, 4, 5} else []
+        notes = []
         only = {low for name, kind, low, _ in filters or () if name == "r_out" and kind == 1}
         if only:
             hidden = sum(on and v not in only for v, on in zip(values["r_out"], live))

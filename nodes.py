@@ -294,25 +294,32 @@ def percent(part, whole):
     return f"{maps.grouped(part)} ({maps.percents([part], whole)[0]})"
 
 
-def spread_lines(spread, nodes, placing, cover):
-    """Рядки журналу про активну розстановку, ті самі числа, що в легенді карти.
+def spread_counts(spread, nodes, placing):
+    """Числа активної розстановки, ті самі, що в легенді карти: {назва або клас: кількість ПП}.
 
-    placing: номери ПП з помилками розміщення; усі відсотки від кількості ПП розстановки.
+    placing: номери ПП з помилками розміщення. "" - ноди без помилок.
     """
     total = len(spread.points)
     kinds = maps.point_classes(((n.point, fail_class(n)) for n in nodes), placing)
     inside = {n: kind for n, kind in kinds.items() if n in spread.points}
     count = Counter(inside.values())
     count["missing"] = total - len(inside)
-    critical = sum(count[k] for k in maps.CRITICAL)
+    count.update(total=total, placed=len(inside), outside=len(kinds) - len(inside),
+                 critical=sum(count[k] for k in maps.CRITICAL))
+    return count
+
+
+def spread_lines(spread, count, cover):
+    """Рядки журналу про активну розстановку; count зі spread_counts, відсотки від кількості її ПП."""
+    total = count["total"]
     return [f"Активна розстановка: ПП {maps.grouped(total)} (100%), "
             f"ПЗ, які можна відпрацювати: {maps.grouped(len(spread.shots))}",
-            f"  ноди встановлено: {percent(len(inside), total)}",
-            f"  без помилок: {percent(count[""], total)}",
-            f"  критичний статус: {percent(critical, total)}",
+            f"  ноди встановлено: {percent(count['placed'], total)}",
+            f"  без помилок: {percent(count[''], total)}",
+            f"  критичний статус: {percent(count['critical'], total)}",
             *(f"    {name}: {percent(count[k], total)}" for k, (name, _) in maps.CRITICAL.items()),
             f"  {maps.FAILS['noise'][0]}: {percent(count['noise'], total)}",
-            f"  ПП з нодами поза активною розстановкою: {maps.grouped(len(kinds) - len(inside))}",
+            f"  ПП з нодами поза активною розстановкою: {maps.grouped(count['outside'])}",
             f"  ПЗ враховано, якщо ноди є щонайменше на {cover}% ПП його розстановки".replace(".", ",")]
 
 

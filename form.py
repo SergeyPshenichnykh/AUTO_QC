@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """Оформлення дейліка: карти, фото, рисунок погоди, графік ф.с. за місяць і сторінки A4.
 
-Усе нижче таблиці повітряних тривог щоразу складається наново: сім карт у сталому порядку,
-однакової ширини і без розтягування, найбільші, що вміщаються по дві на сторінку, а в кінці фото.
-Підписи й формули таблиць наводить tables.py; шаблон лишається яким був.
+Перша сторінка: роботи, друга: темп, витрати часу, погода й тривоги. Усе нижче таблиці тривог
+щоразу складається наново: карти у сталому порядку, на всю ширину заголовків і без розтягування,
+по дві на сторінку, а в кінці фото. Малюнки прив'язано до двох кутів: ширина стовпців у вікні
+Excel залежить від екрана, і малюнок сталого розміру виходив би за правий край на зайву сторінку.
+Підписи й формули таблиць беруться із шаблону; сам шаблон лишається яким був.
 """
 import calendar
+import html
 import io
 import math
 import re
@@ -16,25 +19,36 @@ import mesa
 import xlsx
 
 SURVEY = "Прогрес топогеодезичної зйомки"
-# (назва файлу карти, заголовок розділу); перша стоїть на сторінці з тривогами, далі по дві
+# (назва файлу карти, заголовок розділу); таблиці займають дві сторінки, карти по дві з третьої
 MAPS = (("Topo_Progress_RP", SURVEY + ", ПП / Surveying Progress Map, Receivers"),
         ("Topo_Progress_SP", SURVEY + ", ПЗ / Surveying Progress Map, Sources"),
-        ("Drilling_Progress", "Прогрес буріння / Drilling Progress Map"),
         ("Layout_Progress", "Прогрес встановлення обладнання / Lay-out Progress Map"),
         ("Node_Status", "Карта стану нод / Node Status Map"),
+        ("Lost_Equipment", "Карта втраченого та пошкодженого обладнання / Lost and Damaged Equipment Map"),
         ("Land_Access", "Карта сільгоспугідь / Agricultural access map"),
+        ("Drilling_Progress", "Прогрес буріння / Drilling Progress Map"),
         ("Recording_Progress", "Прогрес відпрацювання / Recording Progress Map"))
-PAGES = ((0,), (1, 2), (3, 4), (5, 6))
+# вкладка місячного: (початок заголовка розділу, карта під ним)
+MONTH = "Місячний"
+MONTH_MAPS = ((SURVEY, "Topo_Progress_RP"), ("Прогрес встановлення обладнання", "Layout_Progress"),
+              ("Прогрес відпрацювання", "Recording_Progress"))
+MONTH_COLUMNS, MONTH_ROWS = 10, 29              # ширина й висота розділу з картою
+LOST = "Lost_Equipment"         # ця карта лише коли за день є перелік втрат
 PHOTOS = "Фотозвіт / Daily Photo report"
-WIND, RAIN = "Графіки швидкості вітру", "Періоди дощу"
-SURVEYING, ALERTS, SCHEDULE = "Топогеодезичні роботи", "Повітряні тривоги", "Графік відпрацювання"
+PICTURES = (".jpg", ".jpeg", ".png")            # формати фото
+PHOTO_LIMIT = 4                                 # більше фото на сторінку не ставимо
+PACE, RAIN, ALERTS = "Темп відпрацювання", "Періоди дощу", "Повітряні тривоги"     # PACE починає другу сторінку
 
-SCALE = 64                      # масштаб друку, %
-MARGIN = 0.25                   # поля вгорі та внизу, дюймів
-PAGE = 1245                     # висота A4 за цього масштабу і полів, пт, із запасом 1%
+SCALE = 67                      # масштаб друку, %; за 67 ширина стовпців на друці точно така, як у малюнків
+TOP, BOTTOM = 0.5, 0.12         # поля вгорі та внизу, дюймів; рядки Excel друкує нижчими, тож насправді внизу теж 0,5
+LEFT, RIGHT = 0.7, 0.3          # поля з боків, дюймів; таблиця трохи вужча, щоб не переходила на ще одну сторінку
+PAGE = 1186.5                   # висота рядків на сторінці, пт
 HEAD = 10                       # рядок заголовка карти, пт; заголовок займає два рядки
 STEP = 0.75                     # висота рядка Excel кратна пікселю, пт
-MAP_ROWS, PHOTO_ROWS, PHOTO_ROW = 38, 31, 14
+MAP_ROWS, PHOTO_ROW = 38, 14
+PHOTO_GAP = 10                  # між фото, пікселів
+PHOTO_FRAME, PHOTO_SIDE = 1, 1200               # рамка фото: ширина до висоти, ширина у пікселях
+SPARE = 1.04                    # на друці Excel рядки на 3% нижчі, ніж малюнок такої самої висоти
 DETAIL = 2480                   # ширина карти у файлі дейліка, пікселів
 EMU = 9525                      # одиниць малюнка в пікселі
 LINK = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -53,7 +67,7 @@ def cell_texts(sheet, shared):
 
 
 def plain(xml):
-    return "".join(re.findall(r"<t(?: [^>]*)?>(.*?)</t>", xml, re.S)).strip()
+    return html.unescape("".join(re.findall(r"<t(?: [^>]*)?>(.*?)</t>", xml, re.S))).strip()
 
 
 def split(address):
@@ -100,38 +114,70 @@ def column_widths(sheet, count):
     return [int(w * 7 + 5) for w in widths]
 
 
-def map_rows(width, ratio):
-    """Висоти рядків під картою, пт: у сумі рівно на карту, остача по пікселю на рядок."""
-    pixels, more = divmod(math.ceil(width * ratio + 6), MAP_ROWS)
+def filled(heights, total):
+    """Висоти, пропорційно розтягнуті до total; остачу округлення розкладено по рядках."""
+    share, whole, done, result = total / sum(heights), 0, 0, []
+    for height in heights:
+        whole += height * share
+        result.append(round((whole - done) / STEP) * STEP)
+        done += result[-1]
+    return result
+
+
+def page_heights(tall, usual, second, top):
+    """{рядок: висота} таблиць: кожна з двох сторінок заповнена до PAGE."""
+    result = dict(tall)
+    for rows in (range(1, second), range(second, top)):
+        now = [tall.get(r, usual) for r in rows]
+        if abs(sum(now) - PAGE) >= STEP:         # уже заповнена сторінка не міняється
+            result.update(zip(rows, filled(now, PAGE)))
+    return result
+
+
+def pairs(count):
+    """Номери карт на сторінках, по дві."""
+    return [tuple(range(i, min(i + 2, count))) for i in range(0, count, 2)]
+
+
+def map_rows(width, ratio, least=0):
+    """Висоти рядків під картою, пт: у сумі на карту з запасом, але не менше least; остача по пікселю на рядок."""
+    pixels, more = divmod(max(math.ceil(width * ratio * SPARE + 6), int(least / STEP)), MAP_ROWS)
     return [(pixels + (i < more)) * STEP for i in range(MAP_ROWS)]
 
 
-def map_width(ratios, above, table):
+def map_width(ratios, table, pages):
     """Найбільша спільна ширина карт, за якої кожна сторінка вміщається на A4."""
-    for width in range(table - 6, 300, -1):
-        if all(sum(2 * HEAD + sum(map_rows(width, ratios[i])) for i in page)
-               + (above if 0 in page else 0) <= PAGE for page in PAGES):
+    for width in range(table, 300, -1):
+        if all(sum(2 * HEAD + sum(map_rows(width, ratios[i])) for i in page) <= PAGE for page in pages):
             return width
     raise mesa.MesaError("карти не вміщаються на сторінки A4")
 
 
-def photo_places(sizes, width, height, gap=6):
-    """[(x, y, ширина, висота)]: один або два ряди однакової висоти, фото не розтягнуті."""
-    def grid(rows):
-        shares = [sum(w / h for w, h in row) for row in rows]
-        tall = min([(height - gap * (len(rows) - 1)) / len(rows)]
-                   + [(width - gap * (len(row) - 1)) / share for row, share in zip(rows, shares)])
-        places, y = [], 0
-        for row, share in zip(rows, shares):
-            x = (width - tall * share - gap * (len(row) - 1)) / 2
-            for w, h in row:
-                places.append((x, y, tall * w / h, tall))
-                x += tall * w / h + gap
-            y += tall + gap
-        return places
-    half = len(sizes) // 2                  # чотири фото стають 4 або 2 і 2, три: 3, 1 і 2 або 2 і 1
-    ways = [[sizes]] + [[sizes[:i], sizes[i:]] for i in {half, len(sizes) - half} if i and len(sizes) > 1]
-    return max(map(grid, ways), key=lambda places: sum(w * h for *_, w, h in places))
+def photo_places(count, width):
+    """(ширина рамки, висота рамки, [(x, y)]): рамки однакові за будь-якої кількості фото, по дві в ряду."""
+    wide = int((width - PHOTO_GAP) / 2)
+    tall = int(wide / PHOTO_FRAME)
+    places = []
+    for i in range(count):
+        row = min(2, count - i // 2 * 2)        # непарне останнє фото стає посередині
+        left = (width - row * wide - (row - 1) * PHOTO_GAP) / 2
+        places.append((left + i % 2 * (wide + PHOTO_GAP), i // 2 * (tall * SPARE + PHOTO_GAP)))
+    return wide, tall, places
+
+
+def photo_rows(tall, places):
+    """Висоти рядків під фото, пт."""
+    return [PHOTO_ROW] * math.ceil((places[-1][1] + tall * SPARE + 12) * STEP / PHOTO_ROW)
+
+
+def framed(image):
+    """Фото на всю рамку PHOTO_FRAME без полів і розтягування: зайве обрізано.
+
+    Високе фото обрізається майже все знизу, бо люди й обрій угорі; широке порівну з боків.
+    """
+    from PIL import Image, ImageOps
+    top = 0.05 if image.width / image.height < PHOTO_FRAME else 0.5
+    return ImageOps.fit(image, (PHOTO_SIDE, round(PHOTO_SIDE / PHOTO_FRAME)), Image.LANCZOS, centering=(0.5, top))
 
 
 # ---------------------------------------------------------------- малюнки
@@ -149,7 +195,7 @@ class Drawing:
             return "" if at and unwanted(int(at[1]) + 1, "<xdr:pic>" in match[0]) else match[0]
         self.xml = ANCHOR.sub(judge, self.xml)
         for link in re.findall(r"<Relationship\b[^>]*>", self.links):
-            if f'"{re.search(r"""\bId="([^"]+)""", link)[1]}"' not in self.xml:
+            if '"{}"'.format(re.search(r'\bId="([^"]+)', link)[1]) not in self.xml:
                 self.links = self.links.replace(link, "")
 
     def add(self, name, image, x, y, width, height, row, heights):
@@ -159,26 +205,31 @@ class Drawing:
         image.save(body, "PNG") if kind == "png" else image.save(body, "JPEG", quality=92, dpi=(300, 300))
         file = f"auto_{name}.{kind}"
         self.media[f"xl/media/{file}"] = body.getvalue()
-        while y > heights(row) / STEP:
-            y -= heights(row) / STEP
-            row += 1
-        column = 0
-        while x > self.widths[column]:
-            x -= self.widths[column]
-            column += 1
+
+        def corner(name, x, y, row):
+            column = 0
+            while y > heights(row) / STEP:
+                y -= heights(row) / STEP
+                row += 1
+            while x > self.widths[column]:
+                x -= self.widths[column]
+                column += 1
+            return (f"<xdr:{name}><xdr:col>{column}</xdr:col><xdr:colOff>{int(x * EMU)}</xdr:colOff>"
+                    f"<xdr:row>{row - 1}</xdr:row><xdr:rowOff>{int(y * EMU)}</xdr:rowOff></xdr:{name}>")
+        # правий край на волосину лівіше за край таблиці, інакше Excel додає сторінку
+        ends = corner("from", x, y, row) + corner("to", min(x + width, sum(self.widths) - 0.4), y + height, row)
         number = max(map(int, re.findall(r'<xdr:cNvPr id="(\d+)"', self.xml)), default=1) + 1
         size = f'cx="{int(width * EMU)}" cy="{int(height * EMU)}"'
         self.links = self.links.replace("</Relationships>", (
             f'<Relationship Id="rIdAuto{number}" Type="{LINK}/image" Target="../media/{file}"/></Relationships>'))
         self.xml = self.xml.replace("</xdr:wsDr>", (
-            f"<xdr:oneCellAnchor><xdr:from><xdr:col>{column}</xdr:col><xdr:colOff>{int(x * EMU)}</xdr:colOff>"
-            f"<xdr:row>{row - 1}</xdr:row><xdr:rowOff>{int(y * EMU)}</xdr:rowOff></xdr:from><xdr:ext {size}/>"
+            f"<xdr:twoCellAnchor>{ends}"
             f'<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="{number}" name="{name}"/><xdr:cNvPicPr>'
             f'<a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill>'
             f'<a:blip xmlns:r="{LINK}" r:embed="rIdAuto{number}"/><a:stretch><a:fillRect/></a:stretch>'
             f'</xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext {size}/></a:xfrm>'
             f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/>'
-            f"</xdr:oneCellAnchor></xdr:wsDr>"))
+            f"</xdr:twoCellAnchor></xdr:wsDr>"))
 
 
 def open_picture(path, limit):
@@ -191,21 +242,29 @@ def open_picture(path, limit):
     return image
 
 
-def photos(folder):
-    """(зображення, [зауваження]): від двох до чотирьох фото з папки дня."""
-    files = sorted((p for p in folder.glob("*") if p.suffix.lower() in (".jpg", ".jpeg", ".png")),
-                   key=lambda p: (len(p.stem), p.stem.lower())) if folder.is_dir() else []
+def photo_order(name):
+    """Порядок фото за назвою, числа за величиною: 2.jpg раніше за 10.jpg."""
+    return [(0, int(part), "") if part.isdecimal() else (1, 0, part)
+            for part in re.split(r"(\d+)", name.lower()) if part]
+
+
+def photos(place):
+    """(зображення, [зауваження]): від двох до чотирьох фото з папки дня або зі списку файлів."""
+    files = place if isinstance(place, list) else sorted(
+        (p for p in place.glob("*") if p.suffix.lower() in PICTURES),
+        key=lambda p: photo_order(p.name)) if place.is_dir() else []
     notes, images = [], []
     for path in files:
         try:
             images.append(open_picture(path, 1800))
         except OSError as exc:
             notes.append(f"УВАГА, фото не прочитано: {path.name} ({exc})")
-    if len(images) > 4:
+    if len(images) > PHOTO_LIMIT:
         notes.append(f"УВАГА, фото {len(images)}, у дейлік стали перші чотири")
     elif len(images) < 2:
-        notes.append(f"УВАГА, фото у папці {folder}: {len(images)}, а потрібно від 2 до 4")
-    return images[:4], notes
+        where = "за день" if isinstance(place, list) else f"у папці {place}"
+        notes.append(f"УВАГА, фото {where}: {len(images)}, а потрібно від 2 до 4")
+    return images[:PHOTO_LIMIT], notes
 
 
 # ---------------------------------------------------------------- графік ф.с.
@@ -217,13 +276,10 @@ def cache(values, code):
 
 
 def month_chart(chart, sheet, rows, cells, day):
-    """Графік прийнятих ф.с. за весь місяць звіту, або None, якщо це інший графік."""
+    """Графік записаних без браку ф.с. за весь місяць звіту, або None, якщо це інший графік."""
     ranges = re.findall(rf"<c:f>'?{sheet}'?!\$([A-Z]+)\$\d+:\$\1\$\d+</c:f>", chart)
     if "<c:barChart>" not in chart or len(ranges) != 2 or ranges[0] != "C":
         return None
-    if ranges[1] == "K":                    # у шаблоні всі записані, у дейліку потрібні прийняті
-        chart = re.sub(rf"(<c:f>'?{sheet}'?!\$)K(\$\d+:\$)K(\$)", r"\1P\2P\3", chart)
-        ranges[1] = "P"
     last = calendar.monthrange(day.year, day.month)[1]
     numbers = [rows[day.replace(day=d)] for d in range(1, last + 1)]
     if numbers != list(range(numbers[0], numbers[0] + last)):
@@ -253,6 +309,18 @@ def month_chart(chart, sheet, rows, cells, day):
     return chart
 
 
+def single_labels(chart):
+    """Кругова діаграма, де біля частки двічі стоїть те саме число («11874; 11874»): лишає одне.
+
+    Число пишеться в один рядок: інакше Excel переносить його посередині.
+    """
+    if "<c:pieChart>" not in chart:
+        return None
+    fresh = re.sub(r'(<c:showVal val="1"\s*/>\s*<c:showCatName val=)"1"', r'\1"0"', chart)
+    fresh = re.sub(r"<c:dLbls>.*?</c:dLbls>", lambda m: m[0].replace('wrap="square"', 'wrap="none"'), fresh, flags=re.S)
+    return fresh if fresh != chart else None
+
+
 # ---------------------------------------------------------------- складання
 
 def sections(sheet, top, heights):
@@ -275,11 +343,34 @@ def sections(sheet, top, heights):
     return "".join(rows), merges, number - 1
 
 
+def month_maps(book, path, shared, images):
+    """Ставить на місячний звіт карти дня замість попередніх. Повертає ({частина: текст}, {нова частина: байти})."""
+    sheet = book.read(path).decode("utf-8")
+    texts, (usual, tall) = cell_texts(sheet, shared), row_heights(sheet)
+    starts = [find(texts, title)[1] for title, _ in MONTH_MAPS]
+    links = book.read(f"xl/worksheets/_rels/{PurePosixPath(path).name}.rels").decode("utf-8")
+    draw_path = "xl/" + re.search(r'Target="[^"]*?(drawings/[^"]+)"', links)[1]
+    link_path = f"xl/drawings/_rels/{PurePosixPath(draw_path).name}.rels"
+    widths = column_widths(sheet, MONTH_COLUMNS)
+    drawing = Drawing(book.read(draw_path).decode("utf-8"), book.read(link_path).decode("utf-8"), widths)
+    drawing.drop(lambda row, picture: row >= starts[0])
+
+    def height(row):
+        return tall.get(row, usual)
+    for (_, name), start, end in zip(MONTH_MAPS, starts, starts[1:] + [starts[-1] + MONTH_ROWS]):
+        if image := images.get(name):
+            room = sum(height(r) for r in range(start + 2, end)) / STEP - 8
+            width = min(sum(widths), room * image.width / image.height)
+            drawing.add(name, image, (sum(widths) - width) / 2, 4, width, width * image.height / image.width,
+                        start + 2, height)
+    return {draw_path: drawing.xml, link_path: drawing.links}, drawing.media
+
+
 def dress(book, paths, names, main, data, day, folders, weather, keep_weather):
     """Складає оформлення. Повертає ({частина: текст}, {нова частина: байти}, {прибрані}, [рядки звіту]).
 
     paths: {вкладка: шлях}; names: (головна, для даних); main, data: (текст, рядки дат, числа);
-    folders: (карти дня, фото дня); keep_weather: лишити старий рисунок, якщо погоди немає.
+    folders: (папка карт дня, папка або список фото дня); keep_weather: лишити старий рисунок, якщо погоди немає.
     """
     sheet_name, input_name = names
     _, rows, cells = data
@@ -287,16 +378,18 @@ def dress(book, paths, names, main, data, day, folders, weather, keep_weather):
     notes = []
     texts = cell_texts(sheet, book.read("xl/sharedStrings.xml").decode("utf-8"))
     top = find(texts, SURVEY)[1]
-    wind, rain, after = find(texts, WIND)[1], find(texts, RAIN)[0], find(texts, SURVEYING)[1]
-    alerts, schedule = find(texts, ALERTS)[1], find(texts, SCHEDULE)[1]
-    if not wind < after < alerts < top:
+    second, (rain, wind), alerts = find(texts, PACE)[1], find(texts, RAIN), find(texts, ALERTS)[1]
+    if not second < wind < alerts < top:
         raise mesa.MesaError("змінився порядок розділів дейліка")
     widths = column_widths(sheet, 12)
     usual, tall = row_heights(sheet)
+    tall = page_heights(tall, usual, second, top)
 
     # карти й місце під них
     images = []
-    for name, title in MAPS:
+    chosen = [m for m in MAPS if m[0] != LOST or (folders[0] / f"{LOST}_{day.isoformat()}.jpg").is_file()]
+    pages = pairs(len(chosen))
+    for name, title in chosen:
         path = folders[0] / f"{name}_{day.isoformat()}.jpg"
         try:
             images.append(open_picture(path, DETAIL))
@@ -304,11 +397,20 @@ def dress(book, paths, names, main, data, day, folders, weather, keep_weather):
             images.append(None)
             notes.append(f"УВАГА, немає карти {path.name}: місце під «{title.split(' /')[0]}» порожнє")
     ratios = [i.height / i.width if i else 0.8 for i in images]
-    above = sum(tall.get(r, usual) for r in range(alerts, top))
-    width = map_width(ratios, above, sum(widths))
-    parts = [(title, HEAD, map_rows(width, ratio)) for (_, title), ratio in zip(MAPS, ratios)]
-    fresh, merges, last = sections(sheet, top, parts + [(PHOTOS, PHOTO_ROW, [PHOTO_ROW] * PHOTO_ROWS)])
-    starts = [top + i * (2 + MAP_ROWS) for i in range(len(MAPS) + 1)]
+    width = map_width(ratios, sum(widths), pages)
+    # дві карти на сторінці ділять її порівну, щоб поля зверху й знизу були однакові
+    share = {i: PAGE / 2 - 2 * HEAD for page in pages if len(page) == 2 for i in page}
+    if any(sum(sum(map_rows(width, ratios[i], share[i])) + 2 * HEAD for i in page) > PAGE
+           for page in pages if len(page) == 2):
+        share = {}
+    parts = [(title, HEAD, map_rows(width, ratio, share.get(i, 0)))
+             for i, ((_, title), ratio) in enumerate(zip(chosen, ratios))]
+    pictures, said = photos(folders[1])
+    notes += said
+    *frame, places = photo_places(max(len(pictures), 1), sum(widths))
+    under_photos = photo_rows(frame[1], places)
+    fresh, merges, last = sections(sheet, top, parts + [(PHOTOS, PHOTO_ROW, under_photos)])
+    starts = [top + i * (2 + MAP_ROWS) for i in range(len(chosen) + 1)]
 
     sheet = fixed_heights(sheet, top, usual, tall)
     sheet = sheet.replace("</sheetData>", fresh + "</sheetData>")
@@ -316,7 +418,11 @@ def dress(book, paths, names, main, data, day, folders, weather, keep_weather):
               if int(re.search(r'ref="[A-Z]+(\d+)', m)[1]) < top] + merges
     sheet = re.sub(r"<mergeCells.*?</mergeCells>",
                    f'<mergeCells count="{len(merged)}">{"".join(merged)}</mergeCells>', sheet, flags=re.S)
-    breaks = [wind - 1, alerts - 1] + [starts[page[0]] - 1 for page in PAGES[1:]] + [starts[-1] - 1]
+    breaks = [second - 1] + [starts[page[0]] - 1 for page in pages]
+    closing = sum(head * 2 + sum(under) for _, head, under in (*(parts[i] for i in pages[-1]),
+                                                               (PHOTOS, PHOTO_ROW, under_photos)))
+    if closing > PAGE:                          # інакше фото стають під останньою картою
+        breaks.append(starts[-1] - 1)
     lines = "".join(f'<brk id="{b}" max="16383" man="1"/>' for b in breaks)
     lines = f'<rowBreaks count="{len(breaks)}" manualBreakCount="{len(breaks)}">{lines}</rowBreaks>'
     sheet = re.sub(r"<rowBreaks.*?</rowBreaks>", "", sheet, flags=re.S)
@@ -325,8 +431,10 @@ def dress(book, paths, names, main, data, day, folders, weather, keep_weather):
                             sheet, count=1, flags=re.S)
     if not set_up:
         raise mesa.MesaError("у дейліку немає параметрів сторінки")
-    for side, inches in (("top", MARGIN), ("bottom", MARGIN), ("header", 0.1), ("footer", 0.1)):
+    for side, inches in (("top", TOP), ("bottom", BOTTOM), ("left", LEFT), ("right", RIGHT),
+                         ("header", 0.1), ("footer", 0.1)):
         sheet = re.sub(rf'(<pageMargins\b[^>]*?\b{side}=")[^"]*', rf"\g<1>{inches}", sheet)
+    sheet = re.sub(r'(<printOptions\b[^>]*?) horizontalCentered="1"', r"\1", sheet)     # від лівого поля
     sheet = re.sub(r'(<dimension ref="A1:[A-Z]+)\d+', rf"\g<1>{last}", sheet)
     whole = re.sub(rf"(<definedName name=\"_xlnm\.Print_Area\"[^>]*>'?{sheet_name}'?!)[^<]*",
                    rf"\g<1>$A$1:$L${last}", whole)
@@ -341,50 +449,41 @@ def dress(book, paths, names, main, data, day, folders, weather, keep_weather):
     link_path = f"xl/drawings/_rels/{PurePosixPath(draw_path).name}.rels"
     drawing = Drawing(book.read(draw_path).decode("utf-8"), book.read(link_path).decode("utf-8"), widths)
     replace_wind = weather is not None or not keep_weather
-    drawing.drop(lambda row, picture: row >= top or picture and replace_wind and wind <= row < after)
+    drawing.drop(lambda row, picture: row >= top or picture and replace_wind and wind <= row < alerts)
     fresh_rows = {int(r): float(h) for r, h in re.findall(r'<row r="(\d+)" ht="([\d.]+)"', fresh)}
 
     def height(row):
         return fresh_rows.get(row) or tall.get(row, usual)
-    for (name, _), image, start in zip(MAPS, images, starts):
+    for (name, _), image, start in zip(chosen, images, starts):
         if image:
             drawing.add(name, image, (sum(widths) - width) / 2, 3, width, width * image.height / image.width,
                         start + 2, height)
-    pictures, said = photos(folders[1])
-    notes += said
-    if pictures:
-        room = PHOTO_ROWS * PHOTO_ROW / STEP - 12
-        for i, (image, (x, y, w, h)) in enumerate(zip(pictures, photo_places(
-                [p.size for p in pictures], sum(widths) - 8, room)), 1):
-            drawing.add(f"photo_{i}", image, x + 4, y + 8, w, h, starts[-1] + 2, height)
+    for i, (image, (x, y)) in enumerate(zip(pictures, places), 1):
+        drawing.add(f"photo_{i}", framed(image), x, y + 8, *frame, starts[-1] + 2, height)
     if weather:
         import weather as meteo
-        size = sum(widths[:rain]) - 8, sum(height(r) for r in range(wind + 1, after)) / STEP - 8
-        drawing.add("weather", meteo.picture(weather, day, size), 4, 4, *size, wind + 1, height)
+        size = sum(widths[:rain]) - 8, sum(height(r) for r in range(wind, alerts)) / STEP / SPARE - 8
+        drawing.add("weather", meteo.picture(weather, day, size), 4, 4, *size, wind, height)
 
-    # графік ф.с. за місяць, не ширший за свій заголовок
-    changed, chart_link = {}, None
+    # графік ф.с. за місяць
+    changed, dated = {}, False
     for link in re.findall(r"<Relationship\b[^>]*>", drawing.links):
         if chart := re.search(r'Target="[^"]*?(charts/[^"]+)"', link):
             text = month_chart(book.read(f"xl/{chart[1]}").decode("utf-8"), input_name, rows, cells, day)
             if text:
-                changed[f"xl/{chart[1]}"], chart_link = text, re.search(r'\bId="([^"]+)"', link)[1]
-    if chart_link:
-        title = next(m for m in merged if f'"A{schedule}:' in m)
-        end = split(re.search(r':([A-Z]+\d+)"', title)[1])[0] + 1
-
-        def narrow(match):
-            if f'"{chart_link}"' not in match[0]:
-                return match[0]
-            return re.sub(r"(<xdr:to>\s*<xdr:col>)\d+(</xdr:col>\s*<xdr:colOff>)-?\d+", rf"\g<1>{end}\g<2>0", match[0])
-        drawing.xml = ANCHOR.sub(narrow, drawing.xml)
-    else:
+                changed[f"xl/{chart[1]}"], dated = text, True
+            elif fresh_chart := single_labels(book.read(f"xl/{chart[1]}").decode("utf-8")):
+                changed[f"xl/{chart[1]}"] = fresh_chart
+    if not dated:
         notes.append("УВАГА, графік відпрацювання не знайдено, його дати не оновлено")
 
     changed.update({path: sheet, "xl/workbook.xml": whole, draw_path: drawing.xml, link_path: drawing.links})
+    parts, media = month_maps(book, paths[MONTH], book.read("xl/sharedStrings.xml").decode("utf-8"),
+                              {name: image for (name, _), image in zip(chosen, images)})
+    changed.update(parts)
+    drawing.media.update(media)
     # зображення, на які більше ніхто не посилається
-    used = drawing.links + "".join(book.read(n).decode("utf-8") for n in book.namelist()
-                                   if n.endswith(".rels") and n != link_path)
+    used = "".join(changed.get(n) or book.read(n).decode("utf-8") for n in book.namelist() if n.endswith(".rels"))
     removed = {n for n in book.namelist() if n.startswith("xl/media/") and n not in drawing.media
                and f'/{PurePosixPath(n).name}"' not in used}
     kinds = book.read("[Content_Types].xml").decode("utf-8")
@@ -393,6 +492,6 @@ def dress(book, paths, names, main, data, day, folders, weather, keep_weather):
             kinds = re.sub(r"(<Types\b[^>]*>)", rf'\1<Default Extension="{kind}" ContentType="image/{kind}"/>', kinds)
             changed["[Content_Types].xml"] = kinds
     share = f"{width / sum(widths):.0%}"
-    notes.append(f"карт у дейліку: {sum(1 for i in images if i)} з {len(MAPS)}, ширина {share} ширини таблиць; "
+    notes.append(f"карт у дейліку: {sum(1 for i in images if i)} з {len(chosen)}, ширина {share} ширини таблиць; "
                  f"фото: {len(pictures)}")
     return changed, drawing.media, removed, notes

@@ -23,6 +23,8 @@ import topo
 import xlsx
 
 SIZE = (3240, 2000)          # пікселів, сама карта; легенда додається під нею
+REPORT = (3240, 1780)        # те саме для карт дейліка: разом з легендою вони всі однакові й стають по дві на A4
+LEGEND = 560                 # висота їхньої легенди
 PROJECT_RPS = "01_PROJECT_RPS"     # папка в 05_SPS з файлами живих і випавших ПП
 # значки в легенді, пікселів: розміри, пропорції й крок за зразком замовника
 CONTOUR_SIGN = (88, 62)      # контур площі, не більший за це
@@ -32,6 +34,7 @@ MARGIN = 550                 # м від крайніх пунктів до кр
 FADE = 0.25                  # наскільки освітлити підкладку, щоб пункти читалися
 QUALITY = 85
 SCALE_BAR = 5                # км
+LABELS = 34, 28, 24           # пікселів, номери ПП на карті втраченого обладнання: що їх більше, то дрібніші
 BLACK, WHITE = (0, 0, 0), (255, 255, 255)
 MAGENTA = (255, 0, 255)
 RED = (255, 0, 0)
@@ -56,7 +59,12 @@ KINDS = {
                    {"E": "Вибухові / Explosive", "S": "Вібраційні / Vibro"}),
     "DRILL": Kind("Карта прогресу бурових робіт / Drilling Progress", "ПЗ", 24, (150, 70, 0),
                   {"E1": "E1 4х4 м", "E2": "E2 6х3 м"}),
+    "LOST": Kind("Карта втраченого та пошкодженого обладнання / Lost and Damaged Equipment", "ноди",
+                 10, (0, 60, 160), {"N": ""}),
+    "LAY": Kind("Карта розмотки (встановлення) за добу / Daily Lay-out", "ноди", 10, (0, 60, 160), {"N": ""}),
+    "TURN": Kind("Карта підмотки (збору) за добу / Daily Pick-up", "ноди", 10, (0, 60, 160), {"N": ""}),
 }
+DAILY = {"LAY": "lay_day", "TURN": "turn_day"}      # карти для Quantum: шар роботи за добу
 # класи нод з помилками; порядок - що важливіше, якщо причин кілька
 FAILS = {"dead": ("Геофон не працює", "Geophone dead"),
          "record": ("Збій запису", "Acquisition fault"),
@@ -79,7 +87,8 @@ CHECKED = 11                    # перевірено й ротація: біл
 STATES = ("plan", "empty", "all", "outside", "good", "noise", "missing", "weak", "gps", "tests", "battery", "record",
           "dead", "day", "lost", "restored", "moved", "placing",
           "laid", "checked", "picked", "turned", "fresh", "shot", "under0", "under1", "under2",
-          "recorded", "under_day0", "under_day1", "under_day2")
+          "recorded", "under_day0", "under_day1", "under_day2",
+          "found", "damaged", "missed", "damaged_day", "missed_day", *DAILY.values())
 # група R: пункти прийому, кружки; E: вибухові ПЗ, трикутники; S: вібраційні ПЗ, квадрати.
 # Кольори не повторюють червоного й помаранчевого зон. Розбитих раніше тисячі, тому вони
 # дрібні й без обводки, випавші майже такі самі, а повторні й добові більші й обведені
@@ -126,6 +135,18 @@ STYLES = {
     ("fresh", "N"): Style((0, 255, 0), 16, "circle", BLACK, 1),
 }
 STYLES["lost", "N"] = STYLES["lost", "R"]
+# втрачене обладнання: таких ПП десятки, тому кружки великі й з білою
+# облямівкою; розрізняє їх лише колір, тож за добу він помітно яскравіший
+# і більший, на карті й у легенді
+EQUIPMENT = ("damaged", "missed", "damaged_day", "missed_day", "found")
+STYLES["missed", "N"] = Style((255, 0, 0), 23, "circle", BLACK, 2)
+STYLES["damaged", "N"] = STYLES["missed", "N"]._replace(fill=(0, 60, 230))
+STYLES["missed_day", "N"] = STYLES["missed", "N"]._replace(fill=MAGENTA, diameter=30)
+STYLES["damaged_day", "N"] = STYLES["missed_day", "N"]._replace(fill=(0, 255, 255))
+STYLES["found", "N"] = STYLES["missed_day", "N"]._replace(fill=(0, 235, 0))
+# розмотка й підмотка за добу: кольори ті самі, що на карті встановлення обладнання
+STYLES["lay_day", "N"] = STYLES["fresh", "N"]._replace(diameter=18)
+STYLES["turn_day", "N"] = STYLES["picked", "N"]._replace(diameter=18)
 # відпрацювання: за проєкт трохи більші, ніж на карті розбивки, за добу яскравіші: світліший
 # колір і біла облямівка HALO навколо всієї групи значків
 STYLES["shot", "E"] = STYLES["all", "E"]._replace(diameter=17)
@@ -220,16 +241,16 @@ def basemap(folder):
     return found[0].with_suffix(".jpg"), dx, x - dx / 2, y + dx / 2
 
 
-def view(points):
+def view(points, size=SIZE):
     """Межі карти в метрах (захід, північ) і метрів у пікселі."""
     xs, ys = [p[0] for p in points], [p[1] for p in points]
-    step = max((max(xs) - min(xs) + 2 * MARGIN) / SIZE[0],
-               (max(ys) - min(ys) + 2 * MARGIN) / SIZE[1])
-    return ((max(xs) + min(xs) - step * SIZE[0]) / 2,
-            (max(ys) + min(ys) + step * SIZE[1]) / 2, step)
+    step = max((max(xs) - min(xs) + 2 * MARGIN) / size[0],
+               (max(ys) - min(ys) + 2 * MARGIN) / size[1])
+    return ((max(xs) + min(xs) - step * size[0]) / 2,
+            (max(ys) + min(ys) + step * size[1]) / 2, step)
 
 
-def background(base, west, north, step):
+def background(base, west, north, step, size=SIZE):
     from PIL import Image
     path, pixel, left, top = base
     limit, Image.MAX_IMAGE_PIXELS = Image.MAX_IMAGE_PIXELS, None   # підкладка своя, велика
@@ -244,15 +265,15 @@ def background(base, west, north, step):
         Image.MAX_IMAGE_PIXELS = limit
     ratio = full[0] / image.size[0] * pixel          # м у пікселі зменшеної підкладки
     box = [(west - left) / ratio, (top - north) / ratio]
-    box += [box[0] + SIZE[0] * step / ratio, box[1] + SIZE[1] * step / ratio]
+    box += [box[0] + size[0] * step / ratio, box[1] + size[1] * step / ratio]
     inside = (max(0, box[0]), max(0, box[1]), min(image.size[0], box[2]), min(image.size[1], box[3]))
     if inside[0] >= inside[2] or inside[1] >= inside[3]:
         raise MapError(f"підкладка {path.name} не покриває площу робіт")
     place = [round((v - box[i % 2]) * ratio / step) for i, v in enumerate(inside)]
-    canvas = Image.new("RGB", SIZE, WHITE)           # поза підкладкою лишається біле
+    canvas = Image.new("RGB", size, WHITE)           # поза підкладкою лишається біле
     canvas.paste(image.resize((place[2] - place[0], place[3] - place[1]),
                               Image.Resampling.LANCZOS, box=inside), place[:2])
-    return Image.blend(canvas, Image.new("RGB", SIZE, WHITE), FADE)
+    return Image.blend(canvas, Image.new("RGB", size, WHITE), FADE)
 
 
 # ---------------------------------------------------------------- зони з KMZ
@@ -485,19 +506,23 @@ def put_pin(image, pin, x, y):
 
 
 def line_labels(draw, points, every, color, place):
-    """Номери ліній біля обох кінців лінії; де тісно, номер відсунуто далі вздовж лінії."""
+    """Номери ліній біля обох кінців лінії; де тісно, номер відсунуто далі вздовж лінії.
+
+    Повертає зайняті ними прямокутники.
+    """
     lines = {}
     for number in points:
         line, station = mesa.split(number)
         lines.setdefault(line, []).append(station)
     first, face, taken = min(lines), font(24, bold=True), []
+    across, down = draw.im.size
 
     def box(at, text):
         half = face.getlength(text) / 2 + 4
         return at[0] - half, at[1] - 13, at[0] + half, at[1] + 13
 
     def free(new):
-        return (new[0] > 0 and new[1] > 0 and new[2] < SIZE[0] and new[3] < SIZE[1]
+        return (new[0] > 0 and new[1] > 0 and new[2] < across and new[3] < down
                 and not any(new[0] < old[2] and old[0] < new[2] and new[1] < old[3]
                             and old[1] < new[3] for old in taken))
 
@@ -519,6 +544,150 @@ def line_labels(draw, points, every, color, place):
         taken.append(box(at, str(line)))
         draw.text(at, str(line), font=face, fill=color, anchor="mm",
                   stroke_width=3, stroke_fill=WHITE)
+    return taken
+
+
+class Boxes:
+    """Зайняті прямокутники; пошук накладань лише серед сусідніх, бо номерів бувають сотні."""
+    CELL = 90
+
+    def __init__(self, boxes=()):
+        self.cells = {}
+        for box in boxes:
+            self.add(box)
+
+    def around(self, box):
+        left, top, right, bottom = (int(v // self.CELL) for v in box)
+        return ((x, y) for x in range(left, right + 1) for y in range(top, bottom + 1))
+
+    def add(self, box):
+        for cell in self.around(box):
+            self.cells.setdefault(cell, []).append(box)
+
+    def hit(self, box, but=()):
+        """Чи накладається box на якийсь із зайнятих, крім перелічених у but."""
+        return any(box[0] < old[2] and old[0] < box[2] and box[1] < old[3] and old[1] < box[3] and old not in but
+                   for cell in self.around(box) for old in self.cells.get(cell, ()))
+
+
+def point_labels(draw, spots, sizes, taken, main, names=None, reach=26):
+    """Номери ПП біля позначок; де тісно, номер відсунуто далі, від позначки до нього йде лінія.
+
+    Якщо місця не вистачає, усі номери дрібніші, див. LABELS; якщо й тоді не вміщаються, то
+    підписано лише номери з main (за добу), знову великими.
+    spots: {номер: (x, y) на карті}; sizes: {номер: діаметр позначки}; taken: прямокутники, які не
+    можна закривати; names: {номер: текст підпису}, без нього сам номер ПП;
+    reach: найдовша лінія до номера, у висотах шрифту.
+    Повертає номери, які лишилися без підпису.
+    """
+    names = names or {n: mesa.label(n) for n in spots}
+    rims = {n: size / 2 + 4 for n, size in sizes.items()}
+    signs = {n: (x - rims[n], y - rims[n], x + rims[n], y + rims[n]) for n, (x, y) in spots.items()}
+    all_signs = Boxes(signs.values())
+    # позначка може стояти на номері лінії, тоді лінія від неї його неминуче перетинає
+    under = {n: [box for box in taken if Boxes([box]).hit(sign)] for n, sign in signs.items()}
+    # позначки, що налягають на цю: їх лінія перетинає, лише коли інакше номер не поставити
+    close = {n: [box for box in signs.values() if Boxes([box]).hit(sign)] for n, sign in signs.items()}
+
+    def spot(number, size, half, boxes, leaders, near=()):
+        """(прямокутник номера, початок і кінець лінії, сама лінія) або None."""
+        (x, y), radius = spots[number], rims[number]
+        for away in range(4, reach * size, 12):
+            for turn in (0, 180, 90, 270, 30, 330, 150, 210, 60, 300, 120, 240, 15, 345, 165, 195, 45, 315, 135,
+                         225, 75, 285, 105, 255):
+                dx, dy = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+                at = x + dx * (radius + away + half[0]), y + dy * (radius + away + half[1])
+                box = at[0] - half[0], at[1] - half[1], at[0] + half[0], at[1] + half[1]
+                if box[0] < 6 or box[1] < 6 or box[2] > draw.im.size[0] - 6 or box[3] > draw.im.size[1] - 6:
+                    continue
+                if boxes.hit(box) or all_signs.hit(box) or leaders.hit(box):
+                    continue
+                end = [min(max(v, low), high) for v, low, high in zip((x, y), box, box[2:])]
+                length = math.dist((x, y), end) or 1
+                start = [a + (b - a) * (radius - 1) / length for a, b in zip((x, y), end)]
+                parts = max(1, round(math.dist(start, end) / 6))     # лінія як низка маленьких прямокутників
+                line = [(px - 3, py - 3, px + 3, py + 3) for px, py in
+                        ([p + (q - p) * i / parts for p, q in zip(start, end)] for i in range(parts + 1))]
+                own = [signs[number], *under[number], *near]
+                if not any(boxes.hit(part, own) or all_signs.hit(part, own) or leaders.hit(part) for part in line):
+                    return box, start, end, line
+        return None
+
+    def arrange(order, size, halves):
+        """([(номер, прямокутник, початок і кінець лінії)], номери без місця)."""
+        boxes, leaders, ready, missed = Boxes(taken), Boxes(), [], []
+        for number in order:
+            if not (found := spot(number, size, halves[number], boxes, leaders)
+                    or spot(number, size, halves[number], boxes, leaders, close[number])):
+                missed.append(number)
+                continue
+            box, start, end, line = found
+            boxes.add(box)
+            for part in line:
+                leaders.add(part)
+            ready.append((number, box, start, end))
+        return ready, missed
+
+    def best(numbers):
+        """(шрифт, розміщені номери, номери без місця): з кількох спроб та, де лінії найкоротші."""
+        # спершу там, де позначки найближче одна до одної: у них найменше вільного місця
+        crowd = sorted(numbers, key=lambda n: (-sum(math.dist(spots[n], p) < 250 for p in spots.values()), n))
+        chosen = None
+        for size in LABELS:
+            face, order = font(size, bold=True), crowd
+            halves = {n: (face.getlength(names[n]) / 2 + size * 0.2, size * 0.6) for n in numbers}
+            for _ in range(8):
+                ready, missed = arrange(order, size, halves)
+                long = {n: math.dist(start, end) for n, _, start, end in ready}
+                worth = len(missed), sum(v * v for v in long.values())
+                if chosen is None or worth < chosen[0]:
+                    chosen = worth, face, ready, missed
+                if len(missed) > len(numbers) / 10 or not order:     # надто тісно: одразу дрібніші
+                    break
+                # кому місця не вистачило або лінія найдовша, той у наступній спробі стає першим
+                ahead = missed or [max(long, key=long.get)]
+                order = ahead + [n for n in order if n not in ahead]
+            if not chosen[3]:
+                break
+        return chosen[1:]
+
+    face, ready, missed = best(spots)
+    if missed:
+        face, ready, missed = best([n for n in spots if n in main])
+        missed = spots.keys() - {number for number, *_ in ready}
+    for _, _, start, end in ready:
+        draw.line((*start, *end), fill=WHITE, width=7)
+        draw.line((*start, *end), fill=BLACK, width=3)
+    for number, box, _, _ in ready:
+        draw.rectangle(box, fill=WHITE, outline=BLACK, width=2)
+        draw.text(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), names[number], font=face,
+                  fill=BLACK, anchor="mm")
+    return missed
+
+
+def runs(layer, gap=700):
+    """Сусідні ПП однієї лінії, між якими не більше gap метрів: [[номери]]."""
+    found = []
+    for number in sorted(layer):
+        if found and found[-1][-1] // 10000 == number // 10000 \
+                and math.dist(layer[found[-1][-1]][:2], layer[number][:2]) <= gap:
+            found[-1].append(number)
+        else:
+            found.append([number])
+    return found
+
+
+def run_name(run):
+    """[12225243, 12225253, 12225255, 12225257] -> '1222/5243, 5253–5257'; пікети на лінії йдуть через один."""
+    parts = []
+    for flag in (number % 10000 for number in run):
+        if parts and flag - parts[-1][-1] <= 2:
+            parts[-1].append(flag)
+        else:
+            parts.append([flag])
+    if parts[4:]:
+        return f"{mesa.label(run[0])}–{run[-1] % 10000} ({len(run)})"
+    return f"{run[0] // 10000}/" + ", ".join(f"{p[0]}–{p[-1]}" if p[1:] else str(p[0]) for p in parts)
 
 
 def panel(draw, box):
@@ -552,7 +721,8 @@ def with_legend(image, kind, table, zones, stations=0):
     """
     from PIL import Image, ImageDraw
     face, bold, small = font(38), font(38, bold=True), font(32)
-    row, pad, groups = 56, 36, KINDS[kind].groups
+    pad, groups = 36, KINDS[kind].groups
+    across, bottom = image.size
     marks = [None, *groups] if len(groups) > 1 else list(groups)
     cut = table.index(None) if None in table else len(table)
     columns = table[:cut], table[cut + 1:]
@@ -562,14 +732,21 @@ def with_legend(image, kind, table, zones, stations=0):
     most = max(len(k.groups) for k in KINDS.values()) + 1       # стовпців на карті ПЗ
     side = round(first + most * widths[0] + 30)      # зони на обох картах на тому самому місці
     several = len(marks) > 1
-    signs_height = row * len(columns[1]) + 12 + ZONE_STEP * sum(1 for n in ZONES if zones.get(n))
-    height = 2 * 24 + max(row * (max(map(len, columns)) + several), signs_height)
-    whole = Image.new("RGB", (SIZE[0], SIZE[1] + height), WHITE)
+    shown = [n for n in ZONES if zones.get(n)]
+    most, row, zone_step, gap = max(map(len, columns)) + several, 56, ZONE_STEP, 24
+    if image.size == REPORT:                 # легенда сталої висоти: рядки стоять рівномірно на всю смугу
+        height, gap = LEGEND, 14
+        row = min(62, (height - 2 * gap) // max(most, len(columns[1]) + len(shown)))
+        zone_step = max(row, 48)
+        gap = (height - row * most) // 2
+    else:
+        height = 2 * gap + max(row * most, row * len(columns[1]) + 12 + zone_step * len(shown))
+    whole = Image.new("RGB", (across, bottom + height), WHITE)
     whole.paste(image, (0, 0))
     draw = ImageDraw.Draw(whole)
-    draw.rectangle((0, SIZE[1], SIZE[0] - 1, SIZE[1] + height - 1), outline=BLACK, width=3)
-    draw.line((side, SIZE[1], side, SIZE[1] + height), fill=BLACK, width=3)
-    top = SIZE[1] + 24 + row // 2
+    draw.rectangle((0, bottom, across - 1, bottom + height - 1), outline=BLACK, width=3)
+    draw.line((side, bottom, side, bottom + height), fill=BLACK, width=3)
+    top = bottom + gap + row // 2
     if several:
         x = first
         for group, width in zip(marks, widths):
@@ -577,7 +754,9 @@ def with_legend(image, kind, table, zones, stations=0):
                       fill=BLACK, anchor="lm")
             x += width
         top += row
-    for left, right, lines in ((0, side, columns[0]), (side, SIZE[0], columns[1])):
+    for left, right, lines in ((0, side, columns[0]), (side, across, columns[1])):
+        # числа не виходять за край смуги
+        room = right - left - 86 - sum(widths[:-1]) - max((bold.getlength(line[3][-1]) for line in lines), default=0)
         for i, (ua, en, state, cells) in enumerate(lines):
             y = top + i * row
             if i % 2 == 0:
@@ -586,7 +765,7 @@ def with_legend(image, kind, table, zones, stations=0):
             draw.text((left + pad, y), ua, font=bold, fill=tone, anchor="lm")
             draw.text((left + pad + bold.getlength(f"{ua} "), y), f"/ {en}", font=small,
                       fill=LETTERS.get(state, (90, 90, 90)), anchor="lm")
-            x = left + first
+            x = left + min(first, room)
             for group, width, cell in zip(marks, widths, cells):
                 signs = [group] if group and cell else []
                 if state in ("restored", "moved") and several:     # число лише загальне, тож обидва значки біля нього
@@ -598,7 +777,8 @@ def with_legend(image, kind, table, zones, stations=0):
                     for look in ("ready", "plan") if state == "ready" else (state,):
                         style = STYLES[look, sign]
                         under = look == "ready"
-                        stamp = dot(style, min(1.9, SIGN / style.diameter)
+                        widest = STYLES["missed_day", "N"] if state in EQUIPMENT else style
+                        stamp = dot(style, min(1.9, SIGN / widest.diameter)
                                     * (READY_SIZE if under else 1))
                         if under:
                             pale(stamp)
@@ -607,10 +787,10 @@ def with_legend(image, kind, table, zones, stations=0):
                 draw.text((x + 50, y), cell, font=bold, fill=tone, anchor="lm")
                 x += width
     half = ZONE_SIGN[0] // 2, ZONE_SIGN[1] // 2
-    middle, y = side + pad + CONTOUR_SIGN[0] // 2, SIZE[1] + 24 + CONTOUR_SIGN[1] // 2
+    middle, y = side + pad + CONTOUR_SIGN[0] // 2, bottom + gap + CONTOUR_SIGN[1] // 2
     if columns[1]:
         y += row * len(columns[1]) + 12
-    for name in reversed([n for n in ZONES if zones.get(n)]):
+    for name in reversed(shown):
         zone = ZONES[name]
         if zone.fill:
             color = tuple(255 - (255 - c) * zone.sign // 100 for c in zone.line)
@@ -619,9 +799,11 @@ def with_legend(image, kind, table, zones, stations=0):
             contour_sign(draw, zone, zones[name], middle, y)
         draw.text((side + pad + CONTOUR_SIGN[0] + 24, y), zone.text, font=face, fill=BLACK,
                   anchor="lm")
-        y += ZONE_STEP
+        y += zone_step
     if stations:
-        x, y = SIZE[0] - 540, SIZE[1] + 310
+        x, y = across - 540, bottom + 310
+        if image.size == REPORT:             # поруч із зонами, нижче чисел
+            y = bottom + gap + row * len(columns[1]) + 12 + CONTOUR_SIGN[1] // 2 + zone_step
         put_pin(whole, station_pin(), x, y + STATION_SIZE // 2)
         draw.text((x + 70, y - 19), f"Метеостанції: {stations}", font=bold, fill=BLACK, anchor="lm")
         draw.text((x + 70, y + 23), "Weather stations", font=small, fill=(90, 90, 90), anchor="lm")
@@ -632,25 +814,30 @@ def title(draw, kind, day):
     big, small = font(44, bold=True), font(32)
     text, second = KINDS[kind].title, f"{PLACE}, {day:%d.%m.%Y}"
     width = max(big.getlength(text), small.getlength(second)) + 60
-    panel(draw, (0, 0, width, 124))
+    box = (0, 0, width, 124)
+    panel(draw, box)
     draw.text((30, 42), text, font=big, fill=BLACK, anchor="lm")
     draw.text((30, 92), second, font=small, fill=BLACK, anchor="lm")
+    return box
 
 
 def north_arrow(draw):
-    x, width = SIZE[0] - 1, 120
-    panel(draw, (x - width, 0, x, 170))
+    x, width = draw.im.size[0] - 1, 120
+    box = (x - width, 0, x, 170)
+    panel(draw, box)
     middle = x - width // 2
     draw.text((middle, 30), "N", font=font(38, bold=True), fill=BLACK, anchor="mm")
     draw.polygon([(middle, 54), (middle - 28, 150), (middle, 128)], fill=BLACK)
     draw.polygon([(middle, 54), (middle + 28, 150), (middle, 128)], fill=WHITE, outline=BLACK)
+    return box
 
 
 def scale_bar(draw, step):
     part, face = 1000 / step, font(27)
-    left = SIZE[0] - part * SCALE_BAR - 80
-    top = SIZE[1] - 92
-    panel(draw, (left - 40, top, SIZE[0] - 1, SIZE[1] - 1))
+    left = draw.im.size[0] - part * SCALE_BAR - 80
+    top = draw.im.size[1] - 92
+    box = (left - 40, top, draw.im.size[0] - 1, draw.im.size[1] - 1)
+    panel(draw, box)
     for km in range(SCALE_BAR + 1):
         x = left + km * part
         if km < SCALE_BAR:
@@ -658,6 +845,7 @@ def scale_bar(draw, step):
                            fill=WHITE if km % 2 else BLACK)
         draw.text((x, top + 30), f"{km} км" if km == SCALE_BAR else str(km),
                   font=face, fill=BLACK, anchor="mm")
+    return box
 
 
 def grouped(number):
@@ -680,7 +868,10 @@ def percents(parts, whole):
 
 
 def draw_map(image, frame, kind, day, points, zones, target):
-    """Малює пункти, зони й оформлення на підкладці image і зберігає у файл target."""
+    """Малює пункти, зони й оформлення на підкладці image і зберігає у файл target.
+
+    Повертає рядки для журналу.
+    """
     from PIL import ImageDraw
     west, north, step = frame
 
@@ -693,13 +884,13 @@ def draw_map(image, frame, kind, day, points, zones, target):
     if kind == "RECORD":
         ready_marks(image, points, place)
     whole = {n: p for layer in points.layers.values() for n, p in layer.items()}
-    line_labels(draw, whole, KINDS[kind].every, KINDS[kind].color, place)
+    taken, notes = line_labels(draw, whole, KINDS[kind].every, KINDS[kind].color, place), []
     for state in STATES:                     # пункти поверх зон, контуру й підписів ліній
         for group in ("", *KINDS[kind].groups):
             if not (layer := points.layers.get((state, group))):
                 continue
             stamps = [dot(STYLES[state, group])]
-            if state == "recorded" or state.startswith("under_day"):    # спершу облямівка під усіма значками шару
+            if state in ("recorded", *EQUIPMENT, *DAILY.values()) or state.startswith("under_day"):    # спершу облямівка під усіма значками шару
                 stamps.insert(0, halo(STYLES[state, group]))
             for stamp in stamps:
                 half = stamp.width / 2
@@ -710,13 +901,30 @@ def draw_map(image, frame, kind, day, points, zones, target):
         pin = station_pin(STATION_LOOK)
         for x, y in sorted(map(place, points.stations), key=lambda p: p[1]):     # ближчі зверху
             put_pin(image, pin, x, y)
-    title(draw, kind, day)
-    north_arrow(draw)
-    scale_bar(draw, step)
-    draw.rectangle((0, 0, SIZE[0] - 1, SIZE[1] - 1), outline=BLACK, width=3)
+    panels = [title(draw, kind, day), north_arrow(draw), scale_bar(draw, step)]
+    if kind == "LOST":
+        spots, sizes = {}, {}
+        for state in EQUIPMENT:              # позначки за добу останні: вони зверху й більші
+            for number, point in points.layers.get((state, "N"), {}).items():
+                spots[number], sizes[number] = place(point), STYLES[state, "N"].diameter
+        fresh = {n for state in EQUIPMENT[2:] for n in points.layers.get((state, "N"), ())}
+        if missed := point_labels(draw, spots, sizes, taken + panels, fresh):
+            notes.append(f"усі номери ПП на карту не вміщаються, підписано лише за добу; без номера {len(missed)}: "
+                         f"{listed(missed)}")
+    if layer := points.layers.get((DAILY.get(kind), "N")):
+        # сусідні позначки стоять впритул, тому один підпис на відрізок лінії
+        size, groups = STYLES[DAILY[kind], "N"].diameter, runs(layer)
+        middle = {run[len(run) // 2]: run_name(run) for run in groups}
+        others = [(x - size / 2, y - size / 2, x + size / 2, y + size / 2)
+                  for x, y in (place(p) for n, p in layer.items() if n not in middle)]
+        if missed := point_labels(draw, {n: place(layer[n]) for n in middle}, dict.fromkeys(middle, size),
+                                  taken + panels + others, middle, middle, 9):
+            notes.append(f"на карті не вистачає місця для номерів ПП, відрізків без підпису: {len(missed)}")
+    draw.rectangle((0, 0, image.width - 1, image.height - 1), outline=BLACK, width=3)
     image = with_legend(image, kind, points.table, zones, len(points.stations))
     target.parent.mkdir(parents=True, exist_ok=True)
     image.save(target, "JPEG", quality=QUALITY, subsampling=0, dpi=(300, 300))
+    return notes
 
 
 # ---------------------------------------------------------------- дані
@@ -1015,8 +1223,8 @@ def survey(topo_folder, earlier, project, ideal_folder, maps_folder, day, target
     # обидві карти в тих самих межах
     frame = view([p[:2] for points in ready.values() for layer in points.layers.values()
                   for p in layer.values()]
-                 + [p for rings in zones.get("01_Contour", ()) for p in rings[0]])
-    image = background(basemap(maps_folder), *frame)
+                 + [p for rings in zones.get("01_Contour", ()) for p in rings[0]], REPORT)
+    image = background(basemap(maps_folder), *frame, REPORT)
     for kind, points in ready.items():
         draw_map(image.copy(), frame, kind, day, points, zones, targets[kind])
     return notes
@@ -1143,6 +1351,25 @@ def layout_points(laid, work, live, dropped, staked, active, stations=()):
     if stations:
         notes.append(f"Метеостанцій на карті: {len(stations)}")
     return Points(layers, table, notes, stations)
+
+
+def daily_points(kind, numbers, live, dropped, staked):
+    """Шари й легенда карти розмотки (LAY) чи підмотки (TURN) за добу; numbers: ПП цієї роботи.
+
+    На карті лише ці ПП. Шару "lines" немає в STATES: його точок не видно, за ними підписано лінії.
+    """
+    places, state = {**(staked or {}), **dropped, **live}, DAILY[kind]
+    work = ("Розмотано за добу", "Daily lay-out") if kind == "LAY" else ("Підмотано за добу", "Daily pick-up")
+    layers = {("lines", "N"): dict(live), (state, "N"): {n: places[n] for n in numbers if n in places}}
+    hidden = numbers - places.keys()
+    return Points(layers, [(*work, state, [grouped(len(numbers))])],
+                  [f"ПП без відомих координат, не на карті: {listed(hidden)}"] if hidden else [])
+
+
+def daily_map(kind, numbers, live, dropped, staked, maps_folder, day, target):
+    """Карта розмотки чи підмотки за добу у файл target. Повертає рядки для журналу."""
+    return equipment_map(kind, daily_points(kind, numbers, live, dropped, staked),
+                         live, dropped, maps_folder, day, target)
 
 
 def node_map(nodes, live, dropped, staked, placing, active, maps_folder, day, target):
@@ -1306,12 +1533,49 @@ def drilling_map(days, planned, shot, live, dropped, maps_folder, day, target):
                          live, dropped, maps_folder, day, target)
 
 
+def lost_points(found, live, dropped, staked):
+    """Шари й легенда карти втраченого обладнання.
+
+    found: шари equipment.on_day, {шар: [Item]}; решта, як у node_points.
+    Проєктні ПП усі однакові, є на них ноди чи ні. За добу - це частина загальної кількості, значки за добу зверху.
+    """
+    places = {**(staked or {}), **dropped, **live}
+    layers, unknown = {("empty", "N"): dict(live)}, set()
+    for state, events in found.items():
+        layers[state, "N"] = {e.point: places[e.point] for e in events if e.point in places}
+        unknown |= {e.point for e in events} - places.keys()
+
+    def number(*states):
+        return [grouped(sum(len(found[state]) for state in states))]
+    table = [
+        ("Втрачено та пошкоджено", "Lost and damaged", None, number("missed", "damaged")),
+        ("   не знайдено", "Lost", "missed", number("missed")),
+        ("   пошкоджено", "Damaged", "damaged", number("damaged")),
+        ("Не знайдено за добу", "Lost today", "missed_day", number("missed_day")),
+        ("Пошкоджено за добу", "Damaged today", "damaged_day", number("damaged_day")),
+        ("Знайдені/Відновлені за добу", "Found/Recovered today", "found", number("found")),
+        None,                                # далі друга колонка легенди
+        ("Проєктні ПП", "Planned", "empty", [grouped(len(live))]),
+    ]
+    notes = ["; ".join(f"{ua.strip()} {cells[0]}" for ua, _, _, cells in filter(None, table))]
+    if unknown:
+        notes.append(f"ПП без відомих координат, не на карті: {len(unknown)}: {listed(unknown)}")
+    return Points(layers, table, notes)
+
+
+def lost_map(found, live, dropped, staked, maps_folder, day, target):
+    """Карта втраченого обладнання за день у файл target. Повертає рядки для журналу."""
+    return equipment_map("LOST", lost_points(found, live, dropped, staked),
+                         live, dropped, maps_folder, day, target)
+
+
 def equipment_map(kind, points, live, dropped, maps_folder, day, target):
     """Малює карту нод чи відпрацювання; межі цих карт однакові."""
     if not has_pillow():
         raise MapError("не встановлено бібліотеку Pillow, програма пропонує її під час запуску")
     zones, notes = read_zones(maps_folder / "00_Zones")
+    size = SIZE if kind in DAILY else REPORT
     frame = view([p[:2] for p in (*live.values(), *dropped.values())]
-                 + [p for rings in zones.get("01_Contour", ()) for p in rings[0]])
-    draw_map(background(basemap(maps_folder), *frame), frame, kind, day, points, zones, target)
-    return notes + points.notes
+                 + [p for rings in zones.get("01_Contour", ()) for p in rings[0]], size)
+    unlabeled = draw_map(background(basemap(maps_folder), *frame, size), frame, kind, day, points, zones, target)
+    return notes + points.notes + unlabeled

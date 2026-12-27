@@ -4,6 +4,9 @@
   "user": "user",
   "tls_mode": "explicit",
   "cert_sha256": "",
+  "ecowitt_application_key": "",
+  "ecowitt_api_key": "",
+  "ecowitt_stations": "",
   "pass": "",
   "remote_dir": "/Project/Topo",
   "local_dir": "../02_Field_Data/01_Topo"
