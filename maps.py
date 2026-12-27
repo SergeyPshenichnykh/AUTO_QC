@@ -23,7 +23,7 @@ import topo
 import xlsx
 
 SIZE = (3240, 2000)          # пікселів, сама карта; легенда додається під нею
-REPORT = (3240, 1780)        # те саме для карт дейліка: разом з легендою вони всі однакові й стають по дві на A4
+REPORT = (3240, 1744)        # те саме для карт дейліка: разом з легендою вони всі однакові й стають по дві на A4
 LEGEND = 560                 # висота їхньої легенди
 PROJECT_RPS = "01_PROJECT_RPS"     # папка в 05_SPS з файлами живих і випавших ПП
 # значки в легенді, пікселів: розміри, пропорції й крок за зразком замовника
@@ -48,9 +48,9 @@ Kind = namedtuple("Kind", "title short every color groups")
 # ПЗ кожна третя: номери сусідніх ліній різняться на 2 і на 8), колір підписів,
 # стовпці легенди {група: назва}
 KINDS = {
-    "RPs": Kind("Карта прогресу розбивки ПП / Receiver Points Staking Progress", "ПП", 10,
+    "RPs": Kind("Карта прогресу розбивки ПП / Receiver Points Surveying Progress", "ПП", 10,
                 (0, 60, 160), {"R": ""}),
-    "SPs": Kind("Карта прогресу розбивки ПЗ / Source Points Staking Progress", "ПЗ", 24,
+    "SPs": Kind("Карта прогресу розбивки ПЗ / Source Points Surveying Progress", "ПЗ", 24,
                 (150, 70, 0), {"E": "Вибухові / Explosive", "S": "Вібраційні / Vibro"}),
     "NODES": Kind("Карта стану нод на ПП / Node Status", "ноди", 10, (0, 60, 160), {"N": ""}),
     "LAYOUT": Kind("Карта прогресу встановлення обладнання / Lay-out Progress", "ноди", 10,
@@ -131,7 +131,7 @@ STYLES = {
     ("laid", "N"): Style((25, 70, 200), 9, "circle"),
     ("checked", "N"): Style((0, 255, 255), CHECKED, "circle", BLACK, 1),
     ("picked", "N"): Style(MAGENTA, 16, "circle", BLACK, 1),
-    ("turned", "N"): Style((255, 140, 0), CHECKED, "circle", BLACK, 1),
+    ("turned", "N"): Style((255, 240, 0), CHECKED, "circle", BLACK, 1),     # жовтий: буферна зона помаранчева
     ("fresh", "N"): Style((0, 255, 0), 16, "circle", BLACK, 1),
 }
 STYLES["lost", "N"] = STYLES["lost", "R"]
@@ -330,21 +330,25 @@ def read_zones(folder):
 
 
 def read_stations(folder):
-    """([координати метеостанцій], причина, якщо їх немає). У файлі кожна станція обведена колом."""
+    """({мітка: координати} метеостанцій, причина, якщо їх немає). У файлі кожна станція обведена колом.
+
+    Запасне джерело: координати беремо з ecowitt.net, а назв у файлі немає.
+    """
     def named(path):                         # «ї» буває записана двома символами
         return STATION_FILE in unicodedata.normalize("NFC", path.name).lower()
     found = [p for p in sorted(folder.glob("*")) if p.suffix.lower() in (".kmz", ".kml") and named(p)]
     if len(found) != 1:
         names = ", ".join(p.name for p in found)
-        return [], (f"у {folder} кілька файлів метеостанцій, лишіть один: {names}" if found
+        return {}, (f"у {folder} кілька файлів метеостанцій, лишіть один: {names}" if found
                     else f"немає файлу метеостанцій (.kmz) у {folder}")
     try:
         polygons = read_polygons(found[0])
     except (OSError, ValueError, TypeError, zipfile.BadZipFile, ElementTree.ParseError) as exc:
-        return [], f"{found[0].name} не прочитано ({exc})"
+        return {}, f"{found[0].name} не прочитано ({exc})"
     if not polygons:
-        return [], f"у {found[0].name} немає жодної метеостанції"
-    return [tuple((min(axis) + max(axis)) / 2 for axis in zip(*rings[0])) for rings in polygons], ""
+        return {}, f"у {found[0].name} немає жодної метеостанції"
+    return {f"#{i}": tuple((min(axis) + max(axis)) / 2 for axis in zip(*rings[0]))
+            for i, rings in enumerate(polygons, 1)}, ""
 
 
 def zone_fill(image, zones, place):
@@ -899,8 +903,12 @@ def draw_map(image, frame, kind, day, points, zones, target):
                     image.paste(stamp, (round(x - half), round(y - half)), stamp)
     if points.stations:
         pin = station_pin(STATION_LOOK)
-        for x, y in sorted(map(place, points.stations), key=lambda p: p[1]):     # ближчі зверху
+        for name, spot in sorted(points.stations.items(), key=lambda s: place(s[1])[1]):     # ближчі зверху
+            x, y = place(spot)
             put_pin(image, pin, x, y)
+            if not name.startswith("#"):
+                draw.text((x, y + 4), name, fill=BLACK, font=font(30, bold=True), anchor="mt",
+                          stroke_width=5, stroke_fill=WHITE)
     panels = [title(draw, kind, day), north_arrow(draw), scale_bar(draw, step)]
     if kind == "LOST":
         spots, sizes = {}, {}
@@ -1102,7 +1110,7 @@ def split_points(kind, files, before, adjoining, planned, ideal, gone, daily):
     # спершу рядки з відсотками, усі від усіх проєктних, потім рядки без відсотків
     table = []
     table.append((f"Проєктні {short}", "Planned", None, cells(plan) if planned else unknown))
-    table.append(("Розбито за проєкт", "Staked to date", "all", cells(count["all"])))
+    table.append(("Розбито за проєкт", "Surveyed to date", "all", cells(count["all"])))
     today_cells = cells(count["day"])
     if not before and repeated > 0:          # повторних не відрізнити: число з Daily_report
         new = daily["new"][1]
@@ -1115,7 +1123,7 @@ def split_points(kind, files, before, adjoining, planned, ideal, gone, daily):
         notes.append(f"{short}: НЕМАЄ файла за день, повторні пункти на карті не позначено")
         if not adjoining:
             today_cells = unknown
-    table.append(("Розбито за добу", "Staked today", "day", today_cells))
+    table.append(("Розбито за добу", "Surveyed today", "day", today_cells))
     table.append(("Залишилось розбити", "Remaining", "plan",
                   cells(count["plan"]) if planned else unknown))
     if kind == "RPs":
@@ -1289,8 +1297,8 @@ def node_points(nodes, live, dropped, staked, placing, active):
         ("Ноди поза активною", "Outside spread", "outside", plain(len(beyond), known)),
         ("   з них не на місці", "Misplaced", "placing", plain(len(beyond & set(placing)))),
         ("Проєктні ПП", "Planned", None, plain(len(live))),
-        ("Розбито, ноди немає", "Staked, no node", "all", plain(count["all"], topo_known)),
-        ("Ще не розбито", "Not staked yet", "plan", plain(count["plan"], topo_known)),
+        ("Розбито, ноди немає", "Surveyed, no node", "all", plain(count["all"], topo_known)),
+        ("Ще не розбито", "Not surveyed yet", "plan", plain(count["plan"], topo_known)),
         ("Випавші за проєктом", "Dropped by project", "lost", plain(len(dropped))),
     ]
     notes = ["; ".join(f"{ua.strip()} {cells[0]}" for ua, _, _, cells in filter(None, table))]
@@ -1305,11 +1313,11 @@ def node_points(nodes, live, dropped, staked, placing, active):
     return Points(layers, table, notes)
 
 
-def layout_points(laid, work, live, dropped, staked, active, stations=()):
+def layout_points(laid, work, live, dropped, staked, active, stations=None):
     """Шари й легенда карти розстановки обладнання.
 
     laid: номери ПП, де сьогодні стоять ноди; work: {шар: номери ПП} роботи за добу або None,
-    якщо немає вчорашніх даних; stations: координати метеостанцій; решта, як у node_points.
+    якщо немає вчорашніх даних; stations: {назва: координати} метеостанцій; решта, як у node_points.
     Відсотки від активної розстановки.
     """
     places = {**(staked or {}), **dropped, **live}
@@ -1349,8 +1357,8 @@ def layout_points(laid, work, live, dropped, staked, active, stations=()):
     if hidden := len(busy - places.keys()):
         notes.append(f"ПП без відомих координат, не на карті: {hidden}")
     if stations:
-        notes.append(f"Метеостанцій на карті: {len(stations)}")
-    return Points(layers, table, notes, stations)
+        notes.append(f"Метеостанцій на карті: {len(stations)}: {', '.join(stations)}")
+    return Points(layers, table, notes, stations or {})
 
 
 def daily_points(kind, numbers, live, dropped, staked):

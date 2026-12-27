@@ -1572,6 +1572,27 @@ def node_map(crew, placed, live, dropped, staked, placing, active, day, stamp):
     save_node_map(crew, "стану нод", "Node_Status", draw, placed, live, dropped, day, stamp)
 
 
+def map_stations(live):
+    """({назва: координати} метеостанцій для карти, [рядки для журналу]): із сайту ecowitt.net, інакше з .kmz.
+
+    Станцію, яку сайт ставить далеко від площі, на карті показати ніде: пишемо про неї в журнал.
+    """
+    places, notes = ecowitt.positions(load_config())
+    if not places:
+        stations, reason = maps.read_stations(TOOL)
+        return stations, notes + [f"УВАГА, метеостанції взято з файлу .kmz, не з сайту{': ' + reason if reason else ''}"]
+    xs, ys = zip(*(p[:2] for p in live.values()))
+    stations = {}
+    for name, (latitude, longitude) in places.items():
+        x, y = maps.utm36(longitude, latitude)
+        if min(xs) - 1000 < x < max(xs) + 1000 and min(ys) - 1000 < y < max(ys) + 1000:
+            stations[name] = x, y
+        else:
+            notes.append(f"УВАГА, метеостанції {name} немає на карті: на ecowitt.net її координати далеко від площі "
+                         f"робіт ({latitude:.4f}, {longitude:.4f}), виправте їх на сайті")
+    return stations, notes
+
+
 def layout_map(crew, placed, live, dropped, staked, active, day, stamp):
     """Карта розстановки обладнання: 04_Maps\\<дата>\\Layout_Progress_<дата>.jpg."""
     def draw(target):
@@ -1585,9 +1606,11 @@ def layout_map(crew, placed, live, dropped, staked, active, day, stamp):
             work, notes = nodes.day_work(placed, before, day)
             crew["work"] = work              # для дейліка
             crew["before"] = before          # які ноди зібрали за добу
-        stations, reason = maps.read_stations(TOOL)
+        stations, said = map_stations(live)
+        notes = said + notes
         if not stations:
-            crew["critical"].append((1, f"карта розстановки обладнання без метеостанцій: {reason}"))
+            crew["critical"].append((1, "карта розстановки обладнання без метеостанцій: немає ні координат "
+                                        "з ecowitt.net, ні файлу .kmz"))
         return maps.layout_map({n.point for n in placed}, work, live, dropped, staked, active,
                                stations, MAPS, day, target) + notes
     save_node_map(crew, "розстановки обладнання", "Layout_Progress", draw, placed, live, dropped,
@@ -1819,7 +1842,8 @@ def check_station(results, day, stamp):
     elif ready is None:
         crew["skipped"].append("готові до відпрацювання ПЗ: немає активної розстановки за цей день")
     else:                                    # для дейліка, те саме число, що на карті
-        crew["open"] = len(planned.keys() & set(ready) - crew["shots"])
+        kinds = [maps.group_of("SPs", planned[n].code) for n in planned.keys() & set(ready) - crew["shots"]]
+        crew["open"] = {kind: kinds.count(kind) for kind in ("S", "E")}
 
     def draw(target):
         return maps.recording_map(before, today, planned, ready, live, dropped, MAPS, day, target)

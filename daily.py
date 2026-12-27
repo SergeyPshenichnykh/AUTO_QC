@@ -37,7 +37,7 @@ COMMENT, OLD_COMMENT = "A11", "E17"             # коментар за день
 # (стовпці початку, кінця і району тривог, їхні рядки від заголовка таблиці)
 ALERT_PLACES, OLD_ALERT_PLACES = ("BCH", range(2, 19)), ("CEJ", range(4, 21))
 FORM_MARK = "Проєкт / Project:"                 # A3 у нинішній формі, A5 у попередній
-SUBMITTED = "CG2"                               # перша графа приймання, є лише в нинішній формі
+LATEST = "CT2"                                  # швидкість вітру окремо від поривів, є лише в нинішній формі
 # пишемо словами, щоб порожня таблиця не виглядала забутою; «не було» лише коли дані отримано
 NO_RAIN, NO_WEATHER = ("Не було", "None"), ("Немає даних", "No data")
 NO_ALERTS, NO_SOURCE = "Тривог за добу не було / No alerts today", "Немає даних про тривоги / No alert data"
@@ -54,13 +54,15 @@ COLUMNS = {"U": (4, "Пікетів в день", "розбито ПП"),
 PLANNED = {"BE4": "проєктні ПП", "BK2": "проєктні вібраційні ПЗ", "BJ2": "проєктні вибухові ПЗ"}
 DRILLED = {"AH": "E1", "AI": "E2"}              # пробурено ПЗ за день, разом з недобуреними
 # графа «Заповнювати» -> що це
-WEATHER = {"D": "температура мін.", "E": "температура макс.", "F": "вітер, м/с", "G": "опади, мм"}
+WEATHER = {"D": "температура мін.", "E": "температура макс.", "F": "вітер і пориви, м/с", "G": "опади, мм",
+           "CT": "вітер мін.", "CU": "вітер середній", "CV": "вітер макс.", "CW": "пориви мін.", "CX": "пориви макс."}
 RECORDED = {"H": "вібраційні", "I": "вибухові E1", "J": "вибухові E2", "R": "повторні вібраційні",
             "T": "повторні вибухові"}
 # стан на кінець доби, вносить лише програма; числа ті самі, що в легендах карт
 SPREAD = {"BX": ("total", "активна розстановка"), "BY": ("placed", "ноди встановлено"),
           "BZ": ("", "без помилок"), "CA": ("critical", "критичний статус"), "CB": ("noise", "високий шум")}
-READY = "CC"                                    # ПЗ, готові до відпрацювання
+READY = "CC"                                    # ПЗ, готові до відпрацювання, разом
+READY_KINDS = {"CQ": ("S", "вібратори"), "CR": ("E", "вибухи")}
 UNDER = {"CD": "E1", "CE": "E2"}                # недобурені, які ще не відпрацьовано
 DRAFT = "CF"                                    # чернетка коментаря, яку склала програма
 PLAN = "BC4"                                    # план ПЗ/день, вноситься в шаблон
@@ -239,9 +241,9 @@ def read_book(path):
 
 
 def current(path):
-    """Чи складено файл за нинішньою формою: роботи на першій сторінці, приймання за оцінками."""
+    """Чи складено файл за нинішньою формою: роботи на першій сторінці, вітер окремо від поривів."""
     _, main, data, _, shared = read_book(path)
-    return form.cell_texts(main, shared).get("A3") == FORM_MARK and SUBMITTED in form.cell_texts(data, shared)
+    return form.cell_texts(main, shared).get("A3") == FORM_MARK and LATEST in form.cell_texts(data, shared)
 
 
 def alert_cells(main, shared):
@@ -307,7 +309,7 @@ def carry_over(data, path, since, day, alerts):
     """
     _, main, old, _, shared = read_book(path)
     places, rows = date_rows(old), date_rows(data)
-    for date in (d for d in places if since < d <= day and d in rows):
+    for date in (d for d in places if since <= d <= day and d in rows):
         row = re.search(rf'<row r="{places[date]}".*?</row>', old, re.S)[0]
         for column in re.findall(r'<c r="([A-Z]+)\d+"', row):
             address = f"{column}{rows[date]}"
@@ -316,9 +318,10 @@ def carry_over(data, path, since, day, alerts):
                 continue
             if empty(data, address) or numbers(data).get(address) == 0:
                 data = put(data, address, value)
-    if name_date(path) != day or form.cell_texts(main, shared).get("A5") != FORM_MARK:
+    texts = form.cell_texts(main, shared)
+    if name_date(path) != day or FORM_MARK not in (texts.get("A3"), texts.get("A5")):
         return data, {}                         # у зовсім старій формі коментар і тривоги за інший день
-    marks = {OLD_COMMENT: COMMENT, **dict(zip(alert_cells(main, shared), alerts))}
+    marks = {COMMENT if texts.get("A3") == FORM_MARK else OLD_COMMENT: COMMENT, **dict(zip(alert_cells(main, shared), alerts))}
     words = {to: v for a, to in marks.items() if (v := contents(main, shared, a)) is not None}
     if day in places and words.get(COMMENT) == contents(old, shared, f"{DRAFT}{places[day]}"):
         words.pop(COMMENT, None)                # чернетку програма складе заново
@@ -506,7 +509,8 @@ def fill_field(data, shared, rows, day, field, drilled):
     if sky:
         data, note = fill_day(data, shared, number, {
             "D": weather.whole(sky.low), "E": weather.whole(sky.high),
-            "F": f"{weather.whole(sky.calm)}-{weather.whole(sky.gust)}", "G": round(sky.rain, 1)}, WEATHER, "погода",
+            "F": f"{weather.whole(sky.calm)}-{weather.whole(sky.gust)}", "G": round(sky.rain, 1),
+            **dict(zip(("CT", "CU", "CV", "CW", "CX"), (round(v, 1) for v in weather.speeds(sky))))}, WEATHER, "погода",
             sky.ends < LATE)
         notes.append(note)
         if sky.ends < LATE:
@@ -584,8 +588,10 @@ def fill_state(data, number, field, drilled, day):
     else:
         notes.append("УВАГА, стан нод не внесено: немає активної розстановки за цей день")
     if field.get("open") is not None:
-        values[READY] = field["open"]
-        notes.append(f"ПЗ, готові до відпрацювання: {values[READY]}")
+        values |= {c: field["open"][kind] for c, (kind, _) in READY_KINDS.items()}
+        values[READY] = sum(field["open"].values())
+        notes.append(f"ПЗ, готові до відпрацювання: {values[READY]}, з них "
+                     + ", ".join(f"{name} {values[c]}" for c, (_, name) in READY_KINDS.items()))
     else:
         notes.append("УВАГА, готові до відпрацювання ПЗ не внесено: немає проєкту MESA або активної розстановки")
     if drilled:
@@ -767,7 +773,7 @@ def fill(folder, day, stamp, set_aside, drilled=None, field=None):
     "active": [(x, y)] ПП активної розстановки, "contour": полігони площі робіт,
     "history": {дата: {ПЗ: Shot}} за рапортами сейсмостанції, "planned": {клітинка: проєктна кількість},
     "work": робота з нодами за добу, "gap_work": функція, що дає її за дату після шаблону,
-    "spread": числа активної розстановки, "open": скільки ПЗ готові, "finished": відпрацьовані ПЗ,
+    "spread": числа активної розстановки, "open": скільки ПЗ готові {"S": вібро, "E": вибух}, "finished": відпрацьовані ПЗ,
     "losses": числа втрат за дні з equipment.by_days,
     "maps": папка карт дня, "photos": папка або список фото дня}; чого немає, того не вносимо.
     folder: папка топозагону за цей день; set_aside(шлях, stamp) прибирає замінений файл.

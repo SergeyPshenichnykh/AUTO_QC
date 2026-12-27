@@ -93,6 +93,44 @@ def last_spots():
         return {}, ""
 
 
+def keep_spots(places):
+    """Зберігає координати станцій на випадок, коли сайту не буде. Повертає рядки для звіту."""
+    try:
+        FOLDER.mkdir(parents=True, exist_ok=True)
+        (FOLDER / SPOTS).write_text(json.dumps(
+            {"asked": f"{dt.datetime.now():%d.%m.%Y %H:%M}", "places": places}, ensure_ascii=False),
+            encoding="utf-8")
+    except OSError as exc:
+        return [f"УВАГА, координати станцій не збережено на ПК: {exc}"]
+    return []
+
+
+def positions(config):
+    """({назва: (широта, довгота)} станцій з переліку, [рядки для звіту]) для карти.
+
+    Координати із сайту; якщо він не відповів, то останні збережені.
+    """
+    keys = tuple(str(config.get(k) or "").strip() for k in KEYS)
+    wanted = {plain(n): str(n) for n in config.get(STATIONS) or []}
+    notes, places = [], {}
+    if all(keys):
+        try:
+            listed = devices(keys)
+            places = spots(listed)
+            notes += keep_spots(places)
+            wanted = wanted or {plain(d.get("name")): str(d.get("name")) for d in listed}
+        except SiteError as exc:
+            notes.append(f"УВАГА, ecowitt.net не відповів: {exc}")
+    if not places:
+        places, asked = last_spots()
+        if places:
+            notes.append(f"УВАГА, координати метеостанцій взято з останнього запиту до сайту, {asked}")
+    names = wanted or {name: name.title() for name in places}
+    if places and (lost := [name for key, name in names.items() if key not in places]):
+        notes.append(f"УВАГА, на ecowitt.net немає координат метеостанцій: {', '.join(lost)}")
+    return {name: places[key] for key, name in names.items() if key in places}, notes
+
+
 def number(value):
     try:
         return float(value)
@@ -145,13 +183,7 @@ def fetch(day, config):
         try:
             listed = devices(keys)
             places = spots(listed)
-            try:
-                FOLDER.mkdir(parents=True, exist_ok=True)
-                (FOLDER / SPOTS).write_text(json.dumps(
-                    {"asked": f"{dt.datetime.now():%d.%m.%Y %H:%M}", "places": places}, ensure_ascii=False),
-                    encoding="utf-8")
-            except OSError as exc:
-                notes.append(f"УВАГА, координати станцій не збережено на ПК: {exc}")
+            notes += keep_spots(places)
             chosen = [d for d in listed if not wanted or plain(d.get("name")) in wanted]
             if extra := [str(d.get("name")) for d in listed if d not in chosen]:
                 notes.append(f"станції акаунта, яких немає в {STATIONS}, не враховано: {', '.join(extra)}")

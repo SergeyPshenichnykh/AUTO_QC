@@ -5,9 +5,12 @@
   0. Усе рахуємо лише за станціями, які стоять в межах площі робіт
      і активної розстановки дня (координати з ecowitt.net) і мають дані.
   1. Температура: найменша і найбільша серед станцій.
-  2. Вітер: від найменшої швидкості до найсильнішого пориву серед станцій.
+  2. Вітер і пориви окремо: швидкість вітру середня по станціях (найменша, середня й найбільша за добу),
+     пориви за крайніми значеннями окремих станцій. Для місячного звіту: від найменшої швидкості до
+     найсильнішого пориву серед станцій.
   3. Опади: найбільша сума за добу серед станцій; періоди дощу з тієї самої станції.
-  4. На рисунку середнє по станціях: вітер, пориви і дощ.
+  4. На рисунку швидкість вітру середня по станціях, а пориви окремою лінією кожної станції, бо допуск
+     за ТЗ стосується поривів і досить однієї станції, щоб зупинитися. Дощ зі станції з правила 3.
 Записи беремо з ecowitt.net (ecowitt.py). Файли all_*.xlsx від сейсмостанції запасні: станцію беремо
 з файлу, якщо сайт її не віддав або у файлі записів більше.
 """
@@ -31,8 +34,12 @@ SCALE = 3                                   # рисунок утричі док
 # minutes: час записів; решта: {графа: [число або None]}
 Station = namedtuple("Station", "name minutes values")
 # rain: сума за добу, мм; periods: [(початок, кінець)] у хвилинах, зі станції wet; ends: останній запис,
-# хвилин; mean: середнє для рисунка (Station); inside: чи лише за станціями активної розстановки
-Weather = namedtuple("Weather", "low high calm gust rain periods wet ends mean count inside")
+# хвилин; mean: середнє для рисунка (Station); stations: враховані станції; inside: чи лише за станціями
+# активної розстановки
+Weather = namedtuple("Weather", "low high calm gust rain periods wet ends mean stations inside")
+# кольори поривів, по одному на станцію
+GUSTS = ("#e00000", "#0a8a2a", "#7a1fc0", "#ff8c00", "#1a1a1a", "#c2187a", "#8a5a00", "#1f3fbf")
+WIND_PART = 0.68                            # частка висоти рисунка під вітер, решта під дощ
 
 
 def read(path, day):
@@ -196,7 +203,7 @@ def day_weather(folder, day, config=None, active=None, contour=None):
                  f"порив {most('gust').name}, опади {wet.name if among('rain', max) else 'не було'}")
     return Weather(among("temperature", min), among("temperature", max), among("speed", min),
                    among("gust", max), among("rain", max), rain_periods(wet), wet,
-                   min(s.minutes[-1] for s in stations), average(stations), len(stations), bool(active and spots)), notes
+                   min(s.minutes[-1] for s in stations), average(stations), stations, bool(active and spots)), notes
 
 
 def whole(value):
@@ -239,38 +246,67 @@ def curve(station, key, place):
     return [place(m, v) for m, v in zip(station.minutes, station.values[key]) if v is not None]
 
 
+def speeds(weather):
+    """(вітер найменший, середній, найбільший; порив найменший, найбільший), м/с: ті самі числа, що на рисунку.
+
+    Вітер за середнім по станціях, пориви за крайніми значеннями окремих станцій.
+    """
+    wind = [v for v in weather.mean.values["speed"] if v is not None]
+    return (min(wind), sum(wind) / len(wind), max(wind), min(extreme(s, "gust", min) for s in weather.stations),
+            weather.gust)
+
+
 def picture(weather, day, size):
-    """Рисунок size пікселів дейліка: вітер угорі, дощ унизу."""
+    """Рисунок size пікселів дейліка: угорі вітер і пориви кожної станції, внизу нижчий графік дощу."""
     from PIL import Image, ImageDraw
     wide, high = (round(n * SCALE) for n in size)
     image = Image.new("RGB", (wide, high), "white")
     draw = ImageDraw.Draw(image)
-    left, right, half = 44 * SCALE, wide - 26 * SCALE, high // 2
-    mean = weather.mean
-    gust, rain = (extreme(mean, key, max) for key in ("gust", "rain"))
-    where = (f"середнє по станціях {'активної розстановки' if weather.inside else 'площі'} / "
-             f"average ({weather.count})")
-    boxes = [(left, up + 22 * SCALE, right, up + half - 20 * SCALE) for up in (0, half)]
+    left, right, middle = 44 * SCALE, wide - 26 * SCALE, round(high * WIND_PART)
+    where = f"метеостанції {'активної розстановки' if weather.inside else 'площі'}"
+    top = (left, 56 * SCALE, right, middle - 20 * SCALE)
+    low = (left, middle + 22 * SCALE, right, high - 20 * SCALE)
+    small, bold = maps.font(9 * SCALE), maps.font(10 * SCALE, True)
 
-    place = panel(draw, boxes[0], f"Вітер / Wind, {day:%d.%m.%Y}, {where}", "м/с", gust * 1.35 or 1)
-    line = curve(mean, "speed", place)
-    draw.polygon([(line[0][0], boxes[0][3]), *line, (line[-1][0], boxes[0][3])], "#5bc0de")
-    draw.line(curve(mean, "gust", place), "#e00000", round(1.4 * SCALE), "curve")
+    def number(value):
+        return f"{value:.1f}".replace(".", ",")
+
+    def key(x, y, text, color, thick):
+        """Рядок легенди від x. Повертає, де він скінчився."""
+        draw.line((x, y, x + 18 * SCALE, y), color, round(thick * SCALE))
+        draw.text((x + 22 * SCALE, y), text, "black", small, "lm")
+        return x + 22 * SCALE + draw.textlength(text, small) + 12 * SCALE
+
+    place = panel(draw, top, "", "м/с", weather.gust * 1.1 or 1)
+    draw.text(((left + right) / 2, 13 * SCALE), f"Швидкість вітру та поривів / Wind and gust speed, {day:%d.%m.%Y}, {where}",
+              "black", bold, "ms")
+    line = curve(weather.mean, "speed", place)
+    draw.polygon([(line[0][0], top[3]), *line, (line[-1][0], top[3])], "#a9dcf0")
+    draw.line(line, "#3a9fc4", round(1.2 * SCALE), "curve")
+    speed = number(extreme(weather.mean, "speed", max))
+    x = key(left, 24 * SCALE, f"Швидкість вітру, середня по станціях / Mean wind speed, max {speed}", "#7cc6e2", 7)
+    x = left
+    draw.text((x, 38 * SCALE), "Пориви / Gusts, max:", "black", small, "lm")
+    x += draw.textlength("Пориви / Gusts, max:", small) + 8 * SCALE
+    strongest = sorted(weather.stations, key=lambda s: extreme(s, "gust", max))
+    colors = dict(zip((s.name for s in reversed(strongest)), GUSTS * len(strongest)))
+    for station in strongest:               # найсильніші пориви зверху
+        draw.line(curve(station, "gust", place), colors[station.name], round(1.2 * SCALE), "curve")
+    start = x
+    for points in (9, 8, 7):                # багато станцій: дрібніший підпис, щоб рядок умістився
+        small = maps.font(points * SCALE)
+        if start + sum(34 * SCALE + draw.textlength(f"{s.name} 00,0", small) for s in strongest) < right:
+            break
+    for station in reversed(strongest):
+        x = key(x, 38 * SCALE, f"{station.name} {number(extreme(station, 'gust', max))}", colors[station.name], 2)
+
     small = maps.font(9 * SCALE)
-    x, y = right - 8 * SCALE, boxes[0][1] + 10 * SCALE
-    for text, color, thick in ((f"Пориви / Gust, max {gust:.1f}".replace(".", ","), "#e00000", 2),
-                               ("Швидкість / Wind speed", "#5bc0de", 7)):
-        draw.text((x, y), text, "black", small, "rm")
-        x -= draw.textlength(text, small) + 6 * SCALE
-        draw.line((x - 22 * SCALE, y, x, y), color, thick * SCALE)
-        x -= 38 * SCALE
-
-    amount = f"{rain:.1f}".replace(".", ",")
-    place = panel(draw, boxes[1], f"Дощ від початку доби / Rainfall, {amount} мм, {where}",
-                  "мм", rain * 1.1 or 1)
-    line = curve(mean, "rain", place)
-    draw.polygon([(line[0][0], boxes[1][3]), *line, (line[-1][0], boxes[1][3])], "#dde7ee")
+    source = f", метеостанція {weather.wet.name}" if weather.rain else ""
+    place = panel(draw, low, f"Дощ від початку доби / Rainfall, {number(weather.rain)} мм{source}", "мм",
+                  weather.rain * 1.1 or 1)
+    line = curve(weather.wet, "rain", place)
+    draw.polygon([(line[0][0], low[3]), *line, (line[-1][0], low[3])], "#dde7ee")
     draw.line(line, "#1f5f8b", round(1.6 * SCALE), "curve")
-    for box in boxes:
+    for box in (top, low):
         draw.rectangle(box, outline="black", width=SCALE // 2)
     return image
