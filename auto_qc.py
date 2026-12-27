@@ -1792,6 +1792,9 @@ def check_station(results, day, stamp):
         say(f"  ПОМИЛКА: {exc}")
         not_checked(crew, f"рапорти Observer не прочитано ({exc})", 1)
         return
+    if crew.get("lacking"):                  # замале число за проєкт гірше за відсутнє
+        say(f"  ПОМИЛКА, карту не побудовано: дані за проєкт неповні, {crew['lacking']}")
+        return
     today = record.shots.get(day)
     before = {n: shot for date, shots in record.shots.items() if date != day
               for n, shot in shots.items()}
@@ -2022,6 +2025,105 @@ def day_photos(server, source, day, stamp, rows):
     return spare
 
 
+def nodes_since(day):
+    """З якої дати потрібні NodeStatus: з дати шаблону, бо дні після неї ще вносити, або вчорашній."""
+    before = day - dt.timedelta(days=1)
+    try:
+        return min(daily.find_base(day)[3], before)
+    except (OSError, ValueError, mesa.MesaError):
+        return before                        # про шаблон напише сам дейлік
+
+
+def earlier_items(source, day, files):
+    """{попередня дата: [файли сервера]}, без яких числа за проєкт і робота за добу неповні.
+
+    Станція: рапорти Observer за всі дні; де їх немає, один найменший файл показує, що день був.
+    Quantum: NodeStatus за вчора і за дні від дати шаблону. Топозагін: файли пунктів за всі дні.
+    """
+    kind, found = source["check"], {}
+    since = nodes_since(day) if kind == "nodes" else dt.date.min
+    for date, items in named_days(files, source["root"]).items():
+        if not since <= date < day:
+            continue
+        named = [(show(item["path"]).rpartition("/")[2], item) for item in items]
+        if kind == "station":
+            chosen = [item for name, item in named if re.search(r"observer.*\.txt$", name, re.I)]
+            if not chosen:                   # записи Segd без рапорту: про це скаже перевірка станції
+                records = [item for name, item in named if name.lower().endswith(".segd")]
+                chosen = sorted(records or items, key=lambda item: item["size"] or 0)[:1]
+        else:
+            rule = nodes.NAME if kind == "nodes" else topo.STAKED_NAME
+            chosen = [item for name, item in named if rule.match(name)]
+        if chosen:
+            found[date] = chosen
+    return found
+
+
+def earlier_days(server, results, day, stamp, rows):
+    """Довантажує потрібні попередні дні, щоб одна дата на новому ПК рахувалася так само, як діапазон.
+
+    Дні, які є на сервері, а взяти їх не вдалося, записує в result["lacking"]: чисел за проєкт
+    без них не показуємо.
+    """
+    say("\nПОПЕРЕДНІ ДНІ")
+    for result in results:
+        source = result["source"]
+        if source["check"] not in EARLIER:
+            continue
+        files = result["files"]
+        if not files:                        # сервер не прочитано: дати беремо з останнього списку
+            known, files = load_lists(), []
+            for root in filter(None, (source["root"], source["mirror"])):
+                files += [{**f, "path": source["root"].rstrip("/") + "/" + relative_to(root, f["path"])}
+                          for folder, entry in known.get(root, {}).items() for f in known_files(folder, entry)]
+            files = list({f["path"]: f for f in files}.values())
+        wanted, lacking = earlier_items(source, day, files), []
+
+        def copies(date, item):              # на ПК файл міг лягти з іншої з двох папок сервера
+            name = local_path(Path(), show(item["path"]).rpartition("/")[2]).name.lower()
+            return [p for p in (source["out"] / date.isoformat()).rglob("*") if p.is_file() and p.name.lower() == name]
+
+        def is_fresh(date, item):
+            ready = copies(date, item)
+            return ready and (source["check"] == "topo" or any(not difference(p, item) for p in ready))
+        for date, items in sorted(wanted.items()):
+            here = source["out"] / date.isoformat()
+            if source["check"] == "station" and not re.search(r"observer.*\.txt$", show(items[0]["path"]), re.I) \
+                    and any(p.is_file() for p in here.rglob("*")):
+                continue                     # рапорту за цей день немає, а що день був, уже видно
+            fresh = [{**item, "why": "для чисел за проєкт"} for item in items if not is_fresh(date, item)]
+            if fresh and result["files"]:
+                part = {**result, "chosen": fresh, "info": [], "critical": []}
+                try:
+                    copy_files(server, part, date, stamp, rows)
+                except (UserError, *NETWORK_ERRORS) as exc:
+                    say(f"  ПОМИЛКА, {source['name']} за {date:%d.%m.%Y}: {show(str(exc))}")
+                result["info"] += [f"{date:%d.%m.%Y}: {text}" for text in part["info"]]
+                result["critical"] += part["critical"]
+            if not all(copies(date, item) for item in items):
+                lacking.append(date)
+        if not wanted and (result["error"] or result["problems"]) and not any(
+                folder.name < day.isoformat() for folder in source["out"].glob("20??-??-??")):
+            result["lacking"] = "папку на сервері не прочитано, а на ПК попередніх днів немає"
+        elif lacking:
+            result["lacking"] = "не довантажено " + ", ".join(f"{date:%d.%m}" for date in lacking)
+        if reason := result.get("lacking"):
+            say(f"  ПОМИЛКА, {source['name']}: {reason}")
+            not_checked(result, f"дані за попередні дні неповні: {reason}. {EARLIER[source['check']]}. "
+                                "Запустіть цю дату ще раз", 0)
+        else:
+            say(f"  {source['name']}: потрібні попередні дні є на ПК, днів {len(wanted)}")
+
+
+def gap_work(source):
+    """Функція: дата -> робота з нодами за той день або None, якщо немає NodeStatus за нього чи за день до."""
+    def work(date):
+        days = date, date - dt.timedelta(days=1)
+        now, before = (nodes.yesterday_nodes(source["out"] / d.isoformat(), d)[0] for d in days)
+        return nodes.day_work(now, before, date)[0] if now and before else None
+    return work
+
+
 def daily_report(results, day, stamp, photos):
     """Щоденний звіт: дані дня у вкладці «Заповнювати», карти, фото і графіки.
 
@@ -2033,6 +2135,10 @@ def daily_report(results, day, stamp, photos):
         say(f"\nЩОДЕННИЙ ЗВІТ\n  ПОМИЛКА, не створено: немає даних топозагону за {day:%d.%m.%Y}")
         return
     say("\nЩОДЕННИЙ ЗВІТ")
+    if lacks := [f"{r['source']['name']}, {r['lacking']}" for r in results
+                 if r.get("lacking") and r["source"]["check"] in ("station", "nodes")]:
+        say(f"  ПОМИЛКА, не створено: дані за проєкт неповні ({'; '.join(lacks)}). Запустіть цю дату ще раз")
+        return
     try:
         holes = next((r.get("drilled") for r in results if r["source"]["check"] == "drilling"), None)
         nodes_crew, shots_crew = (next((r for r in results if r["source"]["check"] == kind), {})
@@ -2044,7 +2150,8 @@ def daily_report(results, day, stamp, photos):
             groups = [maps.group_of("SPs", p.code) for p in project["whole"]["S"] if p.active]
             planned |= {"BK2": len(groups) - groups.count("E"), "BJ2": groups.count("E")}
         field = {"config": load_config(), "maps": MAPS / day.isoformat(), "photos": photos,
-                 "work": nodes_crew.get("work"), "history": shots_crew.get("history"),
+                 "work": nodes_crew.get("work"),
+                 "gap_work": gap_work(nodes_crew["source"]) if nodes_crew else None, "history": shots_crew.get("history"),
                  "planned": planned, "dropped": project.get("control", {}).get("випавші", ({},))[0],
                  "spread": nodes_crew.get("spread"), "active": nodes_crew.get("active"),
                  "contour": maps.read_zones(MAPS / "00_Zones")[0].get("01_Contour"), "open": shots_crew.get("open"),
@@ -2211,6 +2318,11 @@ NAMES = pairs.Names(show, MONTHS)
 NEAREST = "накопичувальний файл за"      # чому взято файл з іншою датою
 # перевірка джерела: чи це її накопичувальний файл; окремого файла за кожен день немає
 CUMULATIVE = {"drilling": drilling.is_report, "equipment": equipment.is_list, "recording": layout.is_report}
+
+
+# без яких попередніх днів не обійтися і чого без них не робимо
+EARLIER = {"station": "Карту відпрацювання, карту потрав і дейлік не зроблено",
+           "nodes": "Дейлік не зроблено", "topo": "Карти топозйомки за добу можуть бути неточні"}
 
 
 def photo_source(sources):
@@ -2821,6 +2933,7 @@ def process_day(server, sources, day):
                 except OSError as exc:
                     say(f"  ПОМИЛКА, {r['source']['name']}: {exc}")
                     not_checked(r, f"файли на ПК не прочитано ({exc})", 1)
+        earlier_days(server, results, day, stamp, rows)
         check_topo(results, day, stamp)
         check_nodes(results, day, stamp)
         day_layout(server, results, day, stamp)

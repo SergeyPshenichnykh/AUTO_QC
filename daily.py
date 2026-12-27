@@ -494,6 +494,12 @@ def fill_shots(data, shared, rows, day, history, drilled):
     return data, notes
 
 
+def equipment_day(work):
+    """{графа: число} роботи з нодами за добу, див. nodes.day_work."""
+    return {"AA": len(work["fresh"]), "AB": len(work["picked"]),
+            "AC": len(work["checked"]) + len(work["turned"]), "AD": len(work["turned"])}
+
+
 def fill_field(data, shared, rows, day, field, drilled):
     """Погода, відпрацьовані ф.с. і обладнання за день. Повертає (текст аркуша, [рядки для звіту])."""
     number, notes, sky = rows[day], [], field.get("weather")
@@ -516,9 +522,7 @@ def fill_field(data, shared, rows, day, field, drilled):
     if work is None:
         notes.append("УВАГА, обладнання за день не внесено: немає придатних NodeStatus за сьогодні і вчора")
     else:
-        data, note = fill_day(data, shared, number, {
-            "AA": len(work["fresh"]), "AB": len(work["picked"]),
-            "AC": len(work["checked"]) + len(work["turned"]), "AD": len(work["turned"])}, EQUIPMENT, "обладнання за день")
+        data, note = fill_day(data, shared, number, equipment_day(work), EQUIPMENT, "обладнання за день")
         notes.append(note)
     if (losses := field.get("losses")) is None:
         notes.append("УВАГА, втрачене й знайдене обладнання не внесено: немає переліку Quantum за цей день")
@@ -527,6 +531,11 @@ def fill_field(data, shared, rows, day, field, drilled):
         notes += said
     gaps = [d for d in sorted(rows) if 0 < (day - d).days <= GAP_DAYS
             and all(empty(data, f"{c}{rows[d]}") for c in EQUIPMENT)]
+    for date in [d for d in gaps if field.get("gap_work") and d > field["since"]]:     # дейліка за той день не робили
+        if (work := field["gap_work"](date)) is not None:
+            data, note = fill_day(data, shared, rows[date], equipment_day(work), EQUIPMENT, f"обладнання за {date:%d.%m}")
+            notes.append(note)
+            gaps.remove(date)
     if gaps:
         notes.append("УВАГА, підсумки обладнання за проєкт неповні, не внесено дні: "
                      + ", ".join(f"{d:%d.%m}" for d in gaps))
@@ -757,7 +766,7 @@ def fill(folder, day, stamp, set_aside, drilled=None, field=None):
     field: {"meteo": папка станції за день, "config": налаштування з ключами ecowitt.net,
     "active": [(x, y)] ПП активної розстановки, "contour": полігони площі робіт,
     "history": {дата: {ПЗ: Shot}} за рапортами сейсмостанції, "planned": {клітинка: проєктна кількість},
-    "work": робота з нодами за добу,
+    "work": робота з нодами за добу, "gap_work": функція, що дає її за дату після шаблону,
     "spread": числа активної розстановки, "open": скільки ПЗ готові, "finished": відпрацьовані ПЗ,
     "losses": числа втрат за дні з equipment.by_days,
     "maps": папка карт дня, "photos": папка або список фото дня}; чого немає, того не вносимо.
@@ -770,7 +779,7 @@ def fill(folder, day, stamp, set_aside, drilled=None, field=None):
     if day not in crew:
         raise mesa.MesaError(f"у Daily_report топозагону немає рядка за {day:%d.%m.%Y}")
     base, target, template, since, old = find_base(day)
-    field = dict(field or {})
+    field = {**(field or {}), "since": since}
     notes = [f"основа: {base.name}"]
     paths, main, data, whole, shared = read_book(base)
     original = main, data
